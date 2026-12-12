@@ -2,7 +2,7 @@
 // 답장·에이전트·다른 확장·기억서재가 쓴 토큰을 그때의 단가와 환율로 계산해 기록한다.
 "use strict";
 
-const AKB_VERSION = "1.3.7";
+const AKB_VERSION = "1.3.8";
 let akbDisposed = false;
 const akbCleanups = [];
 const onCleanup = (fn) => akbCleanups.push(fn);
@@ -4556,21 +4556,25 @@ function receiptData({ main, swipes, peek, chatId }) {
   stepOf("read", "먼저 읽기", "설정 + 지난 대화", [main], mp.krw.in + mp.krw.cw + mp.krw.cr);
   if (mp.think > 0) stepOf("think", "생각하기", "쓰기 전에 혼자 정리", [main], mp.think);
   stepOf("write", "답장 쓰기", "실제로 보이는 답장 글", [main], mp.krw.out - mp.think);
+  // 답장 말고 같이 돈 호출(에이전트·삽화·기억서재·다른 확장)은 한 줄로 모은다. 무엇이 돌았는지는 아래 작은 글씨로.
   const byKind = (kind) => group.filter((e) => kindOf(e) === kind);
-  const agents = byKind("agent");
-  if (agents.length) {
-    const names = [...new Set(agents.flatMap((e) => String(e[E.label] || "에이전트").split(", ")).filter(Boolean))];
-    stepOf("agent", "에이전트 도우미", names.slice(0, 3).join(" · ") + (names.length > 3 ? ` 외 ${names.length - 3}개` : ""), agents, agents.reduce((n, e) => n + entryKrw(e), 0));
+  const helpers = ["agent", "art", "memory", "ext", "gap"].flatMap(byKind);
+  if (helpers.length) {
+    const bits = [];
+    const agents = byKind("agent");
+    if (agents.length) {
+      const names = new Set(agents.flatMap((e) => String(e[E.label] || "에이전트").split(", ")).filter(Boolean));
+      bits.push(`에이전트 ${names.size}개`);
+    }
+    if (byKind("art").length) bits.push("삽화");
+    const mems = byKind("memory");
+    if (mems.length) bits.push(`기억서재 ${mems.reduce((n, e) => n + (e[E.x]?.calls || 1), 0)}번`);
+    const extras = [...byKind("ext"), ...byKind("gap")];
+    if (extras.length) bits.push(`다른 확장 ${extras.length}번`);
+    const noPrice = helpers.filter((e) => e[E.usd] < 0);
+    if (noPrice.length && noPrice.length < helpers.length) bits.push(`단가 없는 호출 ${noPrice.length}개`);
+    stepOf("agent", "에이전트", bits.join(" · "), helpers, helpers.reduce((n, e) => n + entryKrw(e), 0));
   }
-  const arts = byKind("art");
-  if (arts.length) stepOf("art", "삽화", "장면을 읽고 그림 주문서 쓰기", arts, arts.reduce((n, e) => n + entryKrw(e), 0));
-  const mems = byKind("memory");
-  if (mems.length) {
-    const calls = mems.reduce((n, e) => n + (e[E.x]?.calls || 1), 0);
-    stepOf("memory", "기억서재", `이번 턴 ${calls}번 호출${mems.some((e) => e[E.x]?.est) ? ", 일부 어림" : ""}`, mems, mems.reduce((n, e) => n + entryKrw(e), 0));
-  }
-  for (const e of byKind("ext")) stepOf("ext", e[E.label] || "다른 확장", shortModel(e[E.model]), [e], entryKrw(e));
-  for (const e of byKind("gap")) stepOf("ext", e[E.label] || KIND.gap.label, shortModel(e[E.model]), [e], entryKrw(e));
   return {
     main, mv, swipes, peek, chatId, group, rows, rate, save, turnKrw, turnUsd: turnKrw / rate, rrCount: others.length, rrKrw, rrUsd: rrKrw / rate, rrBefore,
     allKrw: turnKrw + rrKrw, allUsd: (turnKrw + rrKrw) / rate, lv, base, truncated, bal, mood, bubble, chips, steps, unpriced,
@@ -4592,8 +4596,23 @@ function savingTips(d) {
   const mv = d.mv;
   const p = mv.price;
   if (p && p.cache > 0 && p.in > p.cache && !mv.cache && mv.inp > 2000 && d.main[E.usd] >= 0) {
-    const extra = entryParts(d.main).krw.in * (1 - p.cache / p.in);
-    if (extra > 0) tips.push({ v: Infinity, h: "이번 턴은 캐시가 안 됐어요", basis: "이번 턴 분석", body: `앞부분을 싸게 읽는 <b>캐시</b>가 이번엔 안 돼서 ${P(extra)} 더 냈어요. 프리셋·로어북을 바꾼 직후나 한참 쉬었다 보내면 캐시가 풀려요.`, badge: `이번 턴 ${B(extra)} 더 냄` });
+    // 입력 전부가 캐시될 수는 없다(새로 보낸 글은 늘 새로 읽는다). 이 채팅에서 캐시가 됐던 최근 턴들의
+    // "입력 중 캐시로 읽은 비율"(가운데 값)만큼만 캐시됐을 거라고 본다. 그런 턴이 3개보다 적으면 "최대"로 적는다.
+    const shares = all
+      .filter((g) => g.main !== d.main && g.main[E.cache] > 0 && g.main[E.inp] > 0)
+      .slice(0, 20)
+      .map((g) => Math.min(1, g.main[E.cache] / g.main[E.inp]))
+      .sort((x, y) => x - y);
+    const known = shares.length >= 3;
+    const share = known ? shares[Math.floor(shares.length / 2)] : 1;
+    const extra = entryParts(d.main).krw.in * share * (1 - p.cache / p.in);
+    const word = known ? "약" : "최대";
+    if (extra > 0) {
+      const why = "프리셋·로어북을 바꾼 직후나 한참 쉬었다 보내면 캐시가 풀려요.";
+      if (d.lv?.level === "lo" && d.base)
+        tips.push({ v: Infinity, h: "캐시가 됐으면 더 쌌어요", basis: "이번 턴 분석", body: `이번 턴은 평소보다 싸게 나왔어요. 다만 앞부분을 싸게 읽는 <b>캐시</b>가 안 돼서, 됐다면 ${word} ${P(extra)} 더 아낄 수 있었어요. ${why}`, badge: `캐시가 됐다면 ${word} ${B(extra)} 덜 냄` });
+      else tips.push({ v: Infinity, h: "이번 턴은 캐시가 안 됐어요", basis: "이번 턴 분석", body: `앞부분을 싸게 읽는 <b>캐시</b>가 이번엔 안 돼서 ${word} ${P(extra)} 더 냈어요. ${why}`, badge: `이번 턴 ${word} ${B(extra)} 더 냄` });
+    }
   }
   const recent = all.slice(0, 20);
   if (recent.length >= 5) {
@@ -4651,22 +4670,24 @@ function savingTips(d) {
 
 /* ── 그림 조각 ── */
 const RC_BULB =
-  '<svg class="akb-wob" width="16" height="18" viewBox="0 0 16 18" fill="#ffe08a" stroke="#c9952a" stroke-width="1.2" stroke-linejoin="round" style="flex:none"><path d="M8 1.5a5.5 5.5 0 0 0-3.2 10c.6.5.9 1 .9 1.8v.7h4.6v-.7c0-.8.3-1.3.9-1.8A5.5 5.5 0 0 0 8 1.5z"/><path d="M5.8 16.3h4.4" fill="none"/></svg>';
+  '<svg width="20" height="22" viewBox="0 0 20 22" fill="#ffe08a" stroke="#c9952a" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="flex:none" aria-hidden="true"><path d="M10 2.2 C6 2 3.3 5 3.5 8.6 C3.6 10.8 4.8 12.2 6 13.4 C6.8 14.2 7 15 7 16.2 L13 16.1 C13 14.9 13.3 14.1 14.1 13.3 C15.4 12 16.5 10.7 16.5 8.4 C16.6 5 13.9 2.3 10 2.2 Z"/><path d="M7.6 19 L12.4 18.9" fill="none"/><path d="M8 9.2 q2 1.8 4 -.1" fill="none" stroke-width="1.1"/></svg>';
 const RC_CHECK =
-  '<svg class="akb-wob" width="16" height="16" viewBox="0 0 16 16" fill="#bfe5d3" stroke="#4fa883" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" style="flex:none"><circle cx="8" cy="8" r="6.8"/><path d="M5 8.3l2 2 4-4.2" fill="none"/></svg>';
+  '<svg width="20" height="20" viewBox="0 0 20 20" fill="#bfe5d3" stroke="#4fa883" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="flex:none" aria-hidden="true"><path d="M10.2 2 C15 1.8 18.2 5.4 18 10.1 C17.8 14.8 14.3 18.2 9.7 18 C5.1 17.8 1.8 14.3 2 9.7 C2.2 5.3 5.4 2.3 11 2.3"/><path d="M6.2 10.4 L8.8 13 L13.8 7.6" fill="none"/></svg>';
 const RC_CLOCK =
   '<svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="6" cy="6" r="4.8"/><path d="M6 3.4V6l1.8 1.2"/></svg>';
 const RC_SCIS_SM =
   '<svg width="11" height="9" viewBox="0 0 16 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="3.5" cy="3" r="2.2"/><circle cx="3.5" cy="9" r="2.2"/><path d="M5.5 4.2 L15 9.5 M5.5 7.8 L15 2.5"/></svg>';
+// 단계 아이콘(40x40). 작은 그림에 흔들림 필터를 걸면 선이 깨져 보여서, 선 자체를 삐뚤게 그린다.
+const RC_RING = "M20.6 3.6 C30.4 3.2 37 10.8 36.5 20.2 C36 29.8 28.8 36.8 19.4 36.4 C10 36 3.3 28.8 3.7 19.4 C4.1 10.6 10.8 4.2 22.4 4.1";
 const RC_STEP = {
-  read: { ic: '<path d="M4 7q5-3 11 0v15q-6-3-11 0z M15 7q6-3 11 0v15q-5-3-11 0z"/>', c: ["#ece9fb", "#a79ee6", "#5b52b8"] },
-  think: { ic: '<path d="M8 20q-5-1-4-6q1-5 6-5q2-4 7-3q5 1 5 5q4 1 3 5q-1 4-6 4z"/><circle cx="8" cy="25" r="1.6"/><circle cx="5" cy="28" r="1"/>', c: ["#fbe9d9", "#e8b894", "#a8673a"] },
-  write: { ic: '<path d="M6 24l2-6L20 6l4 4-12 12z M18 8l4 4"/>', c: ["#fde3d4", "#eeb08c", "#b4562a"] },
-  agent: { ic: '<rect x="7" y="11" width="16" height="12" rx="3"/><path d="M15 11V7"/><circle cx="15" cy="6" r="1.4"/><circle cx="12" cy="17" r="1.2"/><circle cx="18" cy="17" r="1.2"/>', c: ["#dff3ea", "#86cbad", "#2f7e5f"] },
-  art: { ic: '<rect x="5" y="7" width="20" height="16" rx="2"/><circle cx="11" cy="13" r="2"/><path d="M25 19l-5-5-9 9"/>', c: ["#fde3d4", "#eeb08c", "#b4562a"] },
-  memory: { ic: '<path d="M8 6h13v19H9a2 2 0 0 1-2-2V7a1 1 0 0 1 1-1z"/><path d="M11 11h7"/>', c: ["#fbf0c9", "#e1c46a", "#8a6a14"] },
-  ext: { ic: '<path d="M12 7h6v4a2 2 0 1 0 0 0h4v6h-3a2 2 0 1 0 0 4h3v3H8v-6h2a2 2 0 1 0 0-4H8V7z"/>', c: ["#eef0f3", "#b9c0ca", "#5e6876"] },
+  read: { ic: '<path class="f" d="M20 14.6 C17 12.4 13.6 12 10.6 13.2 L10.4 26.3 C13.7 25.3 17 25.7 20 27.7 C23 25.7 26.5 25.3 29.7 26.4 L29.5 13.3 C26.5 12 23 12.4 20 14.6 Z"/><path d="M20 15 L20.1 27.3"/><path class="t" d="M13 17.4 q2.2 -.7 4.4 .3 M13 20.7 q2.2 -.7 4.4 .3 M22.8 17.7 q2.2 -1 4.4 -.3 M22.8 21 q2.2 -1 4.4 -.3"/>', c: ["#ece9fb", "#a79ee6", "#5b52b8"] },
+  think: { ic: '<path class="f" d="M13.6 23.4 C10 23.6 8.8 19.6 11.6 17.9 C11 14.5 15 12.6 17.4 14.5 C19 11.3 24.4 11.7 25.2 15.3 C28.9 14.9 30.6 19.3 27.8 21.5 C28 23.9 24.6 24.9 23 23.3 C21 25.5 16 25.3 13.6 23.4 Z"/><circle class="f" cx="13.4" cy="27.6" r="1.5"/><circle class="f" cx="10.4" cy="30.4" r=".9"/>', c: ["#fbe9d9", "#e8b894", "#a8673a"] },
+  write: { ic: '<path class="f" d="M11.8 28.4 L13.3 23 L24.2 12 C25.2 11 26.8 11 27.8 12 L28.2 12.4 C29.2 13.4 29.2 14.9 28.2 15.9 L17.2 26.9 Z"/><path d="M22.5 13.9 L26.3 17.7 M13.3 23 L17.2 26.9"/><path class="t" d="M20.4 29.6 q1.8 -1.3 3.4 0 t3.4 0"/>', c: ["#fde3d4", "#eeb08c", "#b4562a"] },
+  agent: { ic: '<path class="f" d="M12.2 17.1 C12.2 15.7 13.2 14.9 14.6 14.9 L25.6 14.7 C27 14.7 28 15.7 28 17.1 L28.1 24.5 C28.1 26 27.1 26.9 25.6 26.9 L14.6 27.1 C13.1 27.1 12.2 26.1 12.2 24.6 Z"/><path d="M20 14.7 L20.1 11.9 M10 19.4 L10.1 22.6 M30.1 19.2 L30.2 22.4"/><circle class="d" cx="20.1" cy="10.6" r="1.4"/><circle class="d" cx="16.7" cy="19.9" r="1.3"/><circle class="d" cx="23.6" cy="19.8" r="1.3"/><path d="M17.5 23.3 q2.6 1.7 5.2 -.1"/>', c: ["#dff3ea", "#86cbad", "#2f7e5f"] },
+  ext: { ic: '<path class="f" d="M11.8 15.2 L16.8 15.1 C15.5 11.5 21.3 11.4 20.1 15 L25.4 14.9 L25.5 20.1 C29 18.8 29.2 24.6 25.6 23.4 L25.7 28.5 L11.9 28.7 Z"/>', c: ["#eef0f3", "#b9c0ca", "#5e6876"] },
 };
+const stepIcon = (st) =>
+  `<svg class="akb-rd-icsvg" viewBox="0 0 40 40" fill="none" stroke="${st.c[2]}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="--ic-f:${st.c[0]};--ic-d:${st.c[2]}" aria-hidden="true"><circle cx="20" cy="20" r="15.5" fill="var(--k-paper)" stroke="none"/><path d="${RC_RING}" stroke="${st.c[1]}" stroke-width="1.8"/>${st.ic}</svg>`;
 const CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩";
 
 function cardHtml(d, { phone = false, dark = false, loading = false, empty = "" } = {}) {
@@ -4716,10 +4737,10 @@ function stepsHtml(d) {
       const amt = s.unpriced
         ? `<span class="akb-rd-am"><b class="akb-rd-bad">단가 없음</b><button type="button" class="akb-rd-link" data-act="price" data-i="${i}">단가 적기</button></span>`
         : `<span class="akb-rd-am">${usd(s.usd)}<small>${won(s.krw)}</small></span>`;
-      return `<div class="akb-rd-st"><span class="akb-rd-ic"><svg class="akb-wob" viewBox="0 0 30 30"><circle cx="15" cy="15" r="14" fill="var(--k-paper)" stroke="${c[1]}" stroke-width="1.4"/></svg><svg class="akb-wob" viewBox="0 0 30 30" fill="${c[0]}" stroke="${c[2]}" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round" style="transform:scale(.72)">${st.ic}</svg></span><span><div class="akb-rd-nm" style="color:${c[2]}">${CIRCLED[i] || ""} ${esc(s.name)}</div><div class="akb-rd-ex">${esc(s.sub)}</div></span>${amt}</div>`;
+      return `<div class="akb-rd-st"><span class="akb-rd-ic">${stepIcon(st)}</span><span><div class="akb-rd-nm" style="color:${c[2]}">${CIRCLED[i] || ""} ${esc(s.name)}</div><div class="akb-rd-ex">${esc(s.sub)}</div></span>${amt}</div>`;
     })
     .join("");
-  return `<div class="akb-rd-flow"><svg class="akb-kd" style="left:14px;top:22px" width="4" height="calc(100% - 44px)"><line x1="2" y1="0" x2="2" y2="100%" stroke="#e0d4ca" stroke-width="2" stroke-dasharray="3 4"/></svg>${list}</div>`;
+  return `<div class="akb-rd-flow"><svg class="akb-kd" style="left:18px;top:26px" width="4" height="calc(100% - 52px)"><line x1="2" y1="0" x2="2" y2="100%" stroke="#e0d4ca" stroke-width="2" stroke-dasharray="3 4"/></svg>${list}</div>`;
 }
 
 const tipHtml = (o, more = "") =>
@@ -4731,14 +4752,17 @@ function breakdownHtml(d) {
   const head = kitSH(`답장 입력 ${num(d.mv.inp)} tok은 어디서 왔나`, "violet");
   if (!breakdown) return `${head}<p class="akb-rd-hint">이 답장의 보낸 프롬프트가 저장돼 있지 않아서 요소별로 나눌 수 없어요.</p>`;
   const maxTok = Math.max(...breakdown.rows.map((r) => r.tokens), 1);
+  // 빗금과 꽉 찬 색이 무엇인지는 막대 바로 위에 적는다
   const p = d.mv.price;
-  const legend = `<div class="akb-rd-legend"><span><i style="background:#a79ee6;opacity:.35"></i>캐시로 읽음 (싸요)</span><span><i style="background:#a79ee6"></i>${p && p.cache > 0 ? `새로 읽음 (${Math.round(p.in / p.cache)}배 비싸요)` : "새로 읽음"}</span></div>`;
+  const times = p && p.cache > 0 ? ` (${Math.round(p.in / p.cache)}배 비싸요)` : "";
+  const legend = `<div class="akb-rd-legend"><span><i class="is-c"></i>빗금: 캐시로 읽음 (싸요)</span><span><i class="is-f"></i>꽉 찬 색: 새로 읽음${times}</span></div>`;
   const rows = breakdown.rows
     .map((r) => {
       const col = SECTION[r.cat].color;
       const w = (r.tokens / maxTok) * 100;
+      // 캐시로 읽은 부분은 빗금, 새로 읽은 부분은 꽉 찬 색
       const cw = r.tokens ? (r.cached / r.tokens) * w : 0;
-      return `<div class="akb-rd-src"><span><i style="background:${col}"></i>${SECTION[r.cat].label}</span><span class="akb-rd-srcbar"><u style="width:${cw.toFixed(1)}%;background:${col}"></u><s style="left:${cw.toFixed(1)}%;width:${(w - cw).toFixed(1)}%;background:${col}"></s><em>${num(r.tokens)}</em></span><span class="akb-rd-srcw">${won(r.krw)}<small>${r.fresh <= 1 ? "전부 캐시" : r.cached <= 1 ? "전부 새로" : `${num(r.fresh)} 새로`}</small></span></div>`;
+      return `<div class="akb-rd-src"><span class="akb-rd-srcn"><b><i style="background:${col}"></i>${SECTION[r.cat].label}</b><small>${num(r.tokens)} tok</small></span><span class="akb-rd-srcbar"><u style="width:${cw.toFixed(1)}%;--c:${col}"></u><s style="left:${cw.toFixed(1)}%;width:${(w - cw).toFixed(1)}%;background:${col}"></s></span><span class="akb-rd-srcw">${won(r.krw)}<small>${r.fresh <= 1 ? "전부 캐시" : r.cached <= 1 ? "전부 새로" : `${num(r.fresh)} 새로`}</small></span></div>`;
     })
     .join("");
   return `${head}${legend}${rows}<p class="akb-rd-hint">요소별 금액은 실제로 보낸 프롬프트를 나눠서 어림한 값이에요. 합계는 정확해요.</p>`;
