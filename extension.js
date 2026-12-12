@@ -2,7 +2,7 @@
 // 답장·에이전트·다른 확장·기억서재가 쓴 토큰을 그때의 단가와 환율로 계산해 기록한다.
 "use strict";
 
-const AKB_VERSION = "1.3.6";
+const AKB_VERSION = "1.3.7";
 let akbDisposed = false;
 const akbCleanups = [];
 const onCleanup = (fn) => akbCleanups.push(fn);
@@ -793,7 +793,7 @@ function ensureKit() {
   holder.setAttribute("aria-hidden", "true");
   holder.style.cssText = "position:absolute;width:0;height:0;overflow:hidden";
   holder.innerHTML =
-    '<svg width="0" height="0"><defs><filter id="akb-wob"><feTurbulence type="fractalNoise" baseFrequency="0.035" numOctaves="2" seed="7"/><feDisplacementMap in="SourceGraphic" scale="2.6"/></filter></defs></svg>';
+    '<svg width="0" height="0"><defs><filter id="akb-wob"><feTurbulence type="fractalNoise" baseFrequency="0.035" numOctaves="2" seed="7"/><feDisplacementMap in="SourceGraphic" scale="2.6"/></filter><filter id="akb-wobs" x="-2%" y="-60%" width="104%" height="220%"><feTurbulence type="fractalNoise" baseFrequency="0.035" numOctaves="2" seed="7"/><feDisplacementMap in="SourceGraphic" scale="1.8"/></filter></defs></svg>';
   document.body.append(holder);
   onCleanup(() => holder.remove());
 }
@@ -904,15 +904,18 @@ function kitBubble(text, mood = "calm") {
 }
 
 // 긴 잔액 막대(손그림). pct 0~100, low면 살구색
-function kitBalBar(pct, low = false) {
+// 막대는 늘려 그리지 않는다(넓은 칸에서 모양이 깨졌다). 테두리와 채움을 실제 크기로 그리고 살짝만 흔든다.
+function kitPill(pct, color, cls = "") {
   const p = Math.max(0, Math.min(100, Number(pct) || 0));
-  return `<svg class="akb-wob akb-balbar" width="100%" height="14" viewBox="0 0 226 14" preserveAspectRatio="none"><rect x="2" y="2" width="222" height="10" rx="5" fill="var(--k-track)" stroke="var(--k-trackst)" stroke-width="1.3"/>${p > 0 ? `<rect x="3" y="3" width="${Math.max(3, p * 2.2).toFixed(0)}" height="8" rx="4" fill="${low ? "#f6c1a6" : "#bfe5d3"}"/>` : ""}</svg>`;
+  return `<span class="akb-kbar${cls ? " " + cls : ""}">${p > 0 ? `<i style="width:${p.toFixed(1)}%;background:${color}"></i>` : ""}</span>`;
+}
+function kitBalBar(pct, low = false) {
+  return kitPill(pct, low ? "#f6c1a6" : "#bfe5d3", "akb-balbar");
 }
 // 작은 배터리(한 줄 목록·지갑용). pct 0~100
 function kitMiniBat(pct, color) {
   const p = Math.max(0, Math.min(100, Number(pct) || 0));
-  const col = color || (p < 20 ? "#f6c1a6" : "#bfe5d3");
-  return `<svg class="akb-wob akb-minibat" width="100%" height="12" viewBox="0 0 100 12" preserveAspectRatio="none"><rect x="1" y="1.5" width="98" height="9" rx="4.5" fill="var(--k-track)" stroke="var(--k-trackst)" stroke-width="1" vector-effect="non-scaling-stroke"/>${p > 0 ? `<rect x="1.8" y="2.3" width="${Math.max(2, p * 0.964).toFixed(1)}" height="7.4" rx="3.7" fill="${col}"/>` : ""}</svg>`;
+  return kitPill(p, color || (p < 20 ? "#f6c1a6" : "#bfe5d3"), "akb-minibat");
 }
 // 잔액이 적을 때 글자 옆에 붙는 땀 흘리는 얼굴 배터리
 const kitFaceBat =
@@ -2624,7 +2627,7 @@ function limitBar(label, spent, limit, spentUsd) {
   return htmlNode(
     "div.akb-llimit" + (over ? ".is-over" : ""),
     `<div class="akb-llimit-top"><span class="akb-lmt">${esc(label)}</span><span class="akb-num"><b>${spentUsd === undefined ? U(spent) : usd(spentUsd)}</b> / ${U(limit)} <span class="akb-lmt">(${won(spent)} / ${won(limit)})</span></span></div>
-<svg class="akb-wob" width="100%" height="10" viewBox="0 0 400 10" preserveAspectRatio="none"><rect x="1" y="1.5" width="398" height="7" rx="3.5" fill="var(--k-track)" stroke="var(--k-trackst)" stroke-width="1" vector-effect="non-scaling-stroke"/>${pct > 0 ? `<rect x="1.5" y="2" width="${Math.max(3, pct * 3.97).toFixed(1)}" height="6" rx="3" fill="${over ? "#f08d6b" : "#f7c6d2"}"/>` : ""}</svg>
+${kitPill(pct, over ? "#f08d6b" : "#f7c6d2", "akb-limbar")}
 ${over ? `<div class="akb-llimit-over">${won(spent - limit)} 넘었어요</div>` : ""}`,
   );
 }
@@ -2932,10 +2935,6 @@ function accountView(account) {
   if (isPool(account)) box.append(creditCards(account));
   box.append(weekCard(account));
   box.append(dayList(account));
-  box.append(h("p.akb-lsec", null, "달력"));
-  box.append(calendarView(account));
-  if (ui.day && ui.day.slice(0, 7) === ui.month) box.append(dayDetail(account.id, ui.day));
-  box.append(h("p.akb-lfoot", null, "채팅, 에이전트, 다른 확장, 기억서재의 토큰 수에 그때의 단가와 환율을 곱해 계산해요. 브라우저를 닫아 둔 동안 서버에서만 돈 호출은 빠질 수 있으니, 가끔 잔액 고치기로 맞춰 주세요."));
   return box;
 }
 
@@ -4703,7 +4702,7 @@ function cardHtml(d, { phone = false, dark = false, loading = false, empty = "" 
 <div class="akb-rc-h1">${dateText(d.main[E.t])} ${timeText(d.main[E.t])}</div>
 <div class="akb-rc-h2"><span>${esc(shortModel(d.main[E.model]) || "모델 모름")}</span><span>· ${num(d.tok)} tok</span></div>${chipHtml}
 <div class="akb-rc-rows">${rows}</div>${kitDash(2)}${rr}${total}${bal}
-<div class="akb-rc-cut">${kitScis}<i></i><button type="button" class="akb-rc-more" data-act="more">자세히 보기 ${kitChev(false)}</button><i></i><button type="button" class="akb-rc-lopen" data-act="ledger">가계부 열기 →</button></div></div>`;
+<div class="akb-rc-cut">${kitScis}<i></i><button type="button" class="akb-rc-more" data-act="more">자세히 보기 ${kitChev(false)}</button><i></i></div></div>`;
 }
 
 // 곰돌이 + 말풍선(종이 위에 얹힘)
@@ -4750,28 +4749,13 @@ function detailHtml(d) {
   const tips = savingTips(d);
   const moreTips = tips.length > 1 ? `<details class="akb-rd-more2"><summary>다른 방법 ${tips.length - 1}개 더 ${kitChev(false)}</summary>${tips.slice(1).map((t) => tipHtml(t)).join("")}</details>` : "";
   const x = d.mv.x || {};
-  const sec = (x.d || 0) / 1000;
-  const cell = (k, v) => `<div><span>${k}</span><b>${v}</b></div>`;
-  const max = Number(d.peek?.maxContext || 0);
-  const ctx = x.c && max > 0 ? `<div class="akb-rd-ctx"><div><i style="width:${clamp((x.c / max) * 100, 1, 100).toFixed(1)}%"></i></div><p><span>보낸 내용 ${num(x.c)} tok</span><span>최대 ${num(max)} 중 ${Math.round((x.c / max) * 100)}%</span></p></div>` : "";
-  const info = `<details class="akb-rd-fold"><summary>자세한 정보 (응답 시간, 환율, 단가) ${kitChev(false)}</summary><div class="akb-rd-info">${cell("응답 시간", sec ? `${sec.toFixed(1)}초` : "—")}${cell("초당 출력", sec ? `${num(d.mv.out / sec)} tok` : "—")}${cell("끝난 이유", x.f ? (/stop|end_turn/i.test(x.f) ? "정상 완료" : /length|max/i.test(x.f) ? "길이 제한" : esc(x.f)) : "—")}${cell("요청 횟수", x.r ? `${x.r}번` : "—")}${cell("환율", `${num(d.mv.rate)}원`)}${cell("단가", d.mv.price ? `${esc(d.mv.price.label || "")} $${d.mv.price.in}/$${d.mv.price.cache}/$${d.mv.price.out}` : "없음")}</div>${ctx}</details>`;
-  let rr = "";
-  if (d.swipes.length > 1) {
-    const items = d.swipes
-      .map((s, i) => {
-        const miss = s[E.inp] > 2000 && !s[E.cache];
-        return `<div class="akb-rd-att${s === m ? " is-now" : miss ? " is-miss" : ""}"><span>${i + 1}</span><b>${s[E.usd] < 0 ? "—" : won(s[E.krw])}</b><small>${timeText(s[E.t])}${s === m ? ", 지금" : ""}</small>${miss ? `<em>${MISS_WORD}</em>` : ""}</div>`;
-      })
-      .join("");
-    rr = `<details class="akb-rd-fold"><summary>이 자리 리롤 ${d.swipes.length}번, ${won(d.allKrw)} ${kitChev(false)}</summary><div class="akb-rd-tline">${items}</div></details>`;
-  }
   const note = d.noTurn && (x.old || x.b) ? `<p class="akb-rd-hint">이 답장은 이 기기에서 보낸 게 아니어서 에이전트·기억서재 몫은 나눠 볼 수 없어요.</p>` : "";
   return `${kitTapes()}<div class="akb-rd-top"><div><b>${dateText(m[E.t])} ${timeText(m[E.t])}</b><small>${esc(chatName(d.chatId))} · ${esc(shortModel(m[E.model]))}</small></div><button type="button" class="akb-rd-x" data-act="close" aria-label="닫기">×</button></div>
 ${kitSH("곰돌이가 한 일, 순서대로", "pink")}${stepsHtml(d)}
 <div class="akb-rd-sum"><span>모두 합쳐서</span><span>${kitPair(d.turnUsd, d.turnKrw)}</span></div>
 ${d.rrCount ? `<div class="akb-rd-sum is-sub"><span>${d.rrBefore ? "앞서" : "다른"} 리롤 ${d.rrCount}번까지 합치면</span><span>${kitPair(d.allUsd, d.allKrw)}</span></div>` : ""}${note}
 ${tips.length ? tipHtml(tips[0], moreTips) : ""}
-${breakdownHtml(d)}${rr}${info}
+${breakdownHtml(d)}
 <div class="akb-rd-acts"><button type="button" class="is-ghost" data-act="copy">글로 복사</button><button type="button" class="is-primary" data-act="ledger">가계부에서 보기 →</button></div>`;
 }
 
