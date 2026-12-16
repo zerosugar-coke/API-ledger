@@ -476,6 +476,30 @@
 .akb-fab.is-drag { cursor: grabbing; box-shadow: 0 8px 22px rgba(60, 40, 30, .28); }
 .akb-fab.akb-dark { background: #2b2724; border-color: #4a433e; color: #e9c7a6; }
 @media (prefers-reduced-motion: reduce) { .akb-rcp, .akb-rcs-wrap, .akb-rcs, .akb-rd-wrap, .akb-rd { transition: none; } }
+
+/* 1.3.10: 코파일럿 크레딧 턴 */
+.akb-rc-amt.is-one { display: flex; align-items: center; justify-content: flex-end; white-space: nowrap; }
+.akb-rc-tot.is-cop .akb-rc-totv b { font-size: 18px; }
+.akb-rc-note { display: flex; justify-content: flex-end; margin: -4px 0 9px; font-size: 11px; line-height: 1.45; color: var(--k-t); word-break: keep-all; }
+.akb-rc-note.is-over { display: block; margin: -2px 0 8px; color: var(--k-warn); font-weight: 700; text-align: center; }
+.akb-rc-note.is-other { display: block; margin: -2px 0 8px; text-align: right; }
+.akb-rd .akb-rc-note { margin: 6px 0 2px; }
+/* 테이프 + 곰 발도장 */
+.akb-k-root { --k-paw: #3f9a73; --k-paw-wait: #c2b5a8; }
+.akb-k-root.akb-dark { --k-paw: #8fd3b0; --k-paw-wait: #8d8177; }
+.akb-pawtape { position: relative; display: inline-flex; align-items: center; margin-right: 16px; min-height: 30px; }
+.akb-pawtape.is-none { margin-right: 0; }
+.akb-pawtape-t { position: relative; display: inline-block; padding: 4px 22px 4px 13px; font-size: 11px; font-weight: 700; color: #2f7a57; white-space: nowrap; transform: rotate(1.2deg); }
+.akb-pawtape.is-none .akb-pawtape-t { padding-right: 13px; }
+.akb-pawtape-t > i { position: absolute; inset: 0; background: repeating-linear-gradient(90deg, #c9ecd9 0 6px, #def4e8 6px 12px); clip-path: polygon(2% 0, 98% 5%, 100% 50%, 97% 100%, 1% 95%, 0 50%); opacity: .95; }
+.akb-pawtape-t > span { position: relative; }
+.akb-pawtape.is-wait .akb-pawtape-t, .akb-pawtape.is-none .akb-pawtape-t { color: #8a7b6e; }
+.akb-pawtape.is-wait .akb-pawtape-t > i, .akb-pawtape.is-none .akb-pawtape-t > i { background: repeating-linear-gradient(90deg, #ece3d8 0 6px, #f5eee6 6px 12px); }
+.akb-pawtape-paw { position: absolute; right: -15px; top: 50%; margin-top: -16px; transform: rotate(14deg); }
+.akb-dark .akb-pawtape-t { color: #c9f0dc; }
+.akb-dark .akb-pawtape-t > i { background: repeating-linear-gradient(90deg, #2f5a47 0 6px, #386b54 6px 12px); }
+.akb-dark .akb-pawtape.is-wait .akb-pawtape-t, .akb-dark .akb-pawtape.is-none .akb-pawtape-t { color: #cbbfb3; }
+.akb-dark .akb-pawtape.is-wait .akb-pawtape-t > i, .akb-dark .akb-pawtape.is-none .akb-pawtape-t > i { background: repeating-linear-gradient(90deg, #4a423b 0 6px, #564c44 6px 12px); }
 /* ───────── 1.3.6 가계부 창 (d43) ───────── */
 .akb-lroot { background: rgb(40 30 24 / .22); }
 .akb-lroot .akb-lp {
@@ -725,6 +749,11 @@
   .akb-lsl { grid-template-columns: minmax(56px, auto) minmax(0, 1fr) auto; }
 }
 .akb-dark .akb-dot, .akb-dark .akb-cdots i, .akb-dark .akb-lleg-accts i { box-shadow: 0 0 0 1px rgb(255 255 255 / .35); }
+
+/* 1.3.10: 코파일럿 계좌의 "마리나라에서 쓴 턴" */
+.akb-lcopturns { margin: 18px 2px 0; }
+.akb-lcopturns .akb-sh { margin: 0; }
+.akb-lcopturns + .akb-ldays { margin-top: 8px; }
 /* ───────── 1.3.6 설정 시트 · 처음 설정 · 계좌 추가 (다꾸) ───────── */
 .akb-sheet-wrap.akb-k-root, .akb-onb.akb-k-root {
   --k-sheet: #fbf8f4; --k-inpline: #d6cabf; --k-seg: #e2d8cf; --k-rowline: #ece4dc; --k-soft: #f7f3ee; --k-faint: #8f8781;

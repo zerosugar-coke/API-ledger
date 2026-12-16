@@ -2,7 +2,7 @@
 // 답장·에이전트·다른 확장·기억서재가 쓴 토큰을 그때의 단가와 환율로 계산해 기록한다.
 "use strict";
 
-const AKB_VERSION = "1.3.9";
+const AKB_VERSION = "1.3.10";
 let akbDisposed = false;
 const akbCleanups = [];
 const onCleanup = (fn) => akbCleanups.push(fn);
@@ -219,7 +219,7 @@ const TYPES = {
     mark: "C",
     color: "#24292f",
     auto: true,
-    hosts: [],
+    hosts: ["githubcopilot.com"],
     providers: [],
     prices: () => [],
   },
@@ -433,10 +433,12 @@ function mergeLog(baseKeys, local, remote) {
       if (!baseKeys?.has(r[E.key])) out.push(r);
       continue;
     }
-    // 단가를 나중에 적어 다시 계산한 줄이 있으면 그쪽을 남긴다
+    // 단가를 나중에 적어 다시 계산한 줄이 있으면 그쪽을 남긴다. 깃허브 잔액으로 확인한 코파일럿 줄도 확인한 쪽을 남긴다
     const lp = l[E.usd] >= 0;
     const rp = r[E.usd] >= 0;
-    out.push(lp !== rp ? (lp ? l : r) : same(l, r) ? r : l);
+    const lc = !!l[E.x]?.cc;
+    const rc = !!r[E.x]?.cc;
+    out.push(lp !== rp ? (lp ? l : r) : lc !== rc ? (lc ? l : r) : same(l, r) ? r : l);
   }
   for (const l of local) {
     if (seen.has(l[E.key])) continue;
@@ -514,8 +516,53 @@ const copAllowance = (a) => Number(copIsReq(a) ? a?.copilot?.reqAllowance : a?.c
 // 크레딧 숫자: 10보다 작으면 소수 한 자리(0.4), 그보다 크면 반올림
 function crd(n) {
   const v = Number(n) || 0;
+  if (v > 0 && v < 0.095) return String(Math.round(v * 100) / 100);
   return v > 0 && v < 10 ? String(Math.round(v * 10) / 10) : num(v);
 }
+// 크레딧 여러 줄을 소수 한 자리로 적되, 더한 값이 합계(반올림한 값)와 꼭 맞게 나눈다. 맞출 수 없는 경우는 null.
+function crdFit(values, total) {
+  const sum = values.reduce((n, v) => n + v, 0);
+  if (!(total >= 0.095 && total < 9.95) || Math.abs(sum - total) > 0.005) return null;
+  if (values.some((v) => v < 0 || (v > 0 && v < 0.095))) return null;
+  const units = values.map((v) => Math.floor(v * 10 + 1e-9));
+  let left = Math.round(total * 10) - units.reduce((n, u) => n + u, 0);
+  const order = values.map((v, i) => [v * 10 - units[i], i]).sort((x, y) => y[0] - x[0]);
+  for (const [, i] of order) {
+    if (left <= 0) break;
+    units[i]++;
+    left--;
+  }
+  return left ? null : units.map((u) => String(u / 10));
+}
+// 마리나라에서 코파일럿 연결로 쓴 기록(x.cp). 달러 대신 크레딧으로 보여 주고, 다른 계좌의 돈 합계에는 넣지 않는다.
+// x.co: 한 달 크레딧을 다 쓴 뒤라 따로 청구되는 턴(달러로 보여 줌) · x.cq: 방금 쓴 턴이라 깃허브 잔액과 맞춰 볼 것
+// x.cc: 깃허브 잔액이 줄어든 만큼으로 확인한 값 · x.ce: 확인 전에 가계부가 계산했던 달러
+const isCopE = (e) => !!e?.[E.x]?.cp;
+const copOverE = (e) => !!e?.[E.x]?.co;
+const copPendE = (e) => isCopE(e) && !e[E.x].cc;
+const COP_GIVEUP = 24 * 3600000; // 이만큼 지나도 깃허브에 안 잡히면 더 맞춰 보지 않는다
+// 코파일럿 기록 묶음의 합: 크레딧(cr), 따로 청구되는 달러(over), 아직 확인 전인 줄이 있는지(pend)
+function copSum(list) {
+  const out = { cr: 0, over: 0, pend: false, n: 0 };
+  for (const e of list) {
+    if (!isCopE(e)) continue;
+    out.n++;
+    if (copPendE(e)) out.pend = true;
+    if (!(e[E.usd] > 0)) continue;
+    if (copOverE(e)) out.over += e[E.usd];
+    else out.cr += e[E.usd] * 100;
+  }
+  return out;
+}
+// "약 12 크레딧" · "$0.12" · "12 크레딧 + $0.12"
+function copSumText(s) {
+  const parts = [];
+  if (s.cr > 0 || !(s.over > 0)) parts.push(`${crd(s.cr)} 크레딧`);
+  if (s.over > 0) parts.push(usd(s.over));
+  return `${s.pend ? "약 " : ""}${parts.join(" + ")}`;
+}
+// 크레딧 방식 코파일럿 계좌만 마리나라 연결을 묶어 턴마다 계산한다(연간 요금제는 요청 횟수만 본다)
+const copTurns = (a) => a?.type === "copilot" && !copIsReq(a);
 const copAmount = (a, n) => (copIsReq(a) ? `${num(n)}번` : `${crd(n)} 크레딧`);
 // 받아 둔 사용량. 세는 방식(크레딧·요청)을 바꾼 뒤의 옛 숫자는 쓰지 않는다.
 function copAuto(a) {
@@ -830,8 +877,8 @@ function compactLog() {
     const day = dayKey(entry[E.t]);
     const bucket = (state.days[day] ||= {});
     const row = (bucket[entry[E.acct] || "-"] ||= [0, 0, 0, 0]);
-    // 단가가 없던 줄(달러 -1)은 호출 수만 센다
-    if (entry[E.usd] >= 0) {
+    // 단가가 없던 줄(달러 -1)과 코파일럿 크레딧으로 낸 줄은 호출 수만 센다(크레딧은 돈 합계에 넣지 않는다)
+    if (entry[E.usd] >= 0 && !isCopE(entry)) {
       row[0] += Math.max(0, Number(entry[E.krw]) || 0);
       row[1] += Number(entry[E.usd]) || 0;
       row[3] += savedKrw(entry) || 0;
@@ -984,6 +1031,20 @@ function kitMiniBat(pct, color) {
   const p = Math.max(0, Math.min(100, Number(pct) || 0));
   return kitPill(p, color || (p < 20 ? "#f6c1a6" : "#bfe5d3"), "akb-minibat");
 }
+// 테이프 위에 짧은 글을 적고 오른쪽 끝에 곰 발도장을 찍은 표시. kind: ok(확인 끝) · wait(확인 중, 점선 발바닥) · none(발도장 없음)
+function kitPawTape(text, kind = "ok") {
+  const wait = kind !== "ok";
+  const ink = wait ? "var(--k-paw-wait)" : "var(--k-paw)";
+  const dash = wait ? ' stroke-dasharray="2.5 2.5"' : "";
+  const fill = wait ? "none" : ink;
+  const toe = (x, y) => `<circle cx="${x}" cy="${y}" r="2.9" fill="${fill}" stroke="${ink}" stroke-width="1.2"${dash}/>`;
+  const paw =
+    kind === "none"
+      ? ""
+      : `<svg class="akb-wob akb-pawtape-paw" width="32" height="32" viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="18" fill="var(--k-paper, #fffdf8)" stroke="${ink}" stroke-width="1.8"${dash}/><ellipse cx="20" cy="25" rx="7.5" ry="6" fill="${fill}" stroke="${ink}" stroke-width="1.2"${dash}/>${toe(11, 17)}${toe(17, 12)}${toe(23, 12)}${toe(29, 17)}</svg>`;
+  return `<span class="akb-pawtape is-${kind}"><span class="akb-pawtape-t"><i></i><span>${esc(text)}</span></span>${paw}</span>`;
+}
+
 // 잔액이 적을 때 글자 옆에 붙는 땀 흘리는 얼굴 배터리
 const kitFaceBat =
   '<svg class="akb-wob akb-facebat" width="36" height="18" viewBox="0 0 40 20" aria-label="잔액이 얼마 안 남았어요"><rect x="2" y="3" width="31" height="14" rx="3.5" fill="var(--k-track)" stroke="#c46a3a" stroke-width="1.5"/><rect x="34" y="7.5" width="3.5" height="5" rx="1" fill="#c46a3a"/><rect x="4.5" y="5.5" width="4.5" height="9" rx="1.5" fill="#f08d6b"/><circle cx="17" cy="9.5" r="1.1" fill="#6b4a3a"/><circle cx="25" cy="9.5" r="1.1" fill="#6b4a3a"/><path d="M18.5 14 q2.5 -2.2 5 0" fill="none" stroke="#6b4a3a" stroke-width="1.1" stroke-linecap="round"/><path d="M31 -2 q2 3 0 4.5 q-2 -1.5 0 -4.5z" fill="#9fd0ee" stroke="#6fb0d8" stroke-width=".6"/></svg>';
@@ -1021,7 +1082,7 @@ async function api(path, { method = "GET", body } = {}) {
   return response.json();
 }
 
-const cache = { connections: null, connAt: 0, agents: null, agentAt: 0, chatConn: new Map(), orModels: null, orAt: 0, orLoading: null, groups: null, groupAt: 0 };
+const cache = { connections: null, connAt: 0, agents: null, agentAt: 0, chatConn: new Map(), orModels: null, orAt: 0, orLoading: null, groups: null, groupAt: 0, copPrices: null, copAt: 0, copLoading: null };
 
 async function connections(force = false) {
   if (!force && cache.connections && Date.now() - cache.connAt < 5 * 60000) return cache.connections;
@@ -1131,7 +1192,7 @@ function groupFitsAccount(account, group) {
 // 계좌마다 처음 한 번, 주소·종류가 맞는 마리나라 묶음을 자동으로 묶는다(설정에서 바꿀 수 있음).
 async function autoBindGroups() {
   if (!state.cfg?.setup) return;
-  const pending = state.cfg.accounts.filter((a) => a.type !== "copilot" && !Array.isArray(a.groups));
+  const pending = state.cfg.accounts.filter((a) => (a.type !== "copilot" || copTurns(a)) && !Array.isArray(a.groups));
   if (!pending.length) return;
   const groups = await marinaraGroups(true);
   if (!groups.length && !cache.groupAt) return; // 목록을 못 받았으면 다음에
@@ -1151,11 +1212,12 @@ function setGroupOwner(groupId, acctId, on) {
 }
 
 // 연결 하나가 어느 계좌의 돈을 쓰는지: 먼저 마리나라 묶음, 그다음 연결 주소(또는 종류), 안 맞으면 "나머지 연결" 계좌.
+// 코파일럿 계좌는 크레딧 방식일 때만 연결을 받는다(연간 요금제는 요청 횟수만 본다).
 function accountForConnection(conn) {
-  const accounts = (state.cfg?.accounts || []).filter((a) => a.type !== "copilot");
+  const accounts = (state.cfg?.accounts || []).filter((a) => a.type !== "copilot" || copTurns(a));
   if (conn?.accountId) {
     const owner = groupOwner(conn.accountId);
-    if (owner) return owner.id;
+    if (owner && accounts.includes(owner)) return owner.id;
   }
   if (conn) {
     const host = absHost(conn.baseUrl || "");
@@ -1312,6 +1374,90 @@ async function loadOpenRouterModels(force = false) {
   return cache.orLoading;
 }
 
+/* ───────────── 깃허브가 공개한 코파일럿 단가표 ───────────── */
+// 모델마다 100만 토큰당 달러가 적힌 표(github/docs). 코파일럿 계좌의 단가는 여기서 먼저 찾는다.
+
+const COPILOT_PRICE_URL = "https://raw.githubusercontent.com/github/docs/main/data/tables/copilot/models-and-pricing.yml";
+// "Claude Sonnet 4.6" · "claude-sonnet-4.6" · "claude-4.6-sonnet"를 같은 이름으로 본다(낱말을 가나다순으로)
+const copModelKey = (name) =>
+  normModel(name)
+    .replace(/\[\^[^\]]*\]/g, "")
+    .replace(/\(.*?\)/g, " ")
+    .split(/[^a-z0-9.]+/)
+    .filter(Boolean)
+    .sort()
+    .join(" ");
+
+function parseCopilotPrices(text) {
+  const list = [];
+  let cur = null;
+  const money = (v) => {
+    const n = Number(String(v).replace(/[$,\s]/g, ""));
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  for (const raw of String(text || "").split(/\r?\n/)) {
+    const m = /^(- )?\s*([a-z_]+):\s*(.*)$/.exec(raw);
+    if (!m || raw.trimStart().startsWith("#")) continue;
+    const value = m[3].trim().replace(/^(['"])(.*)\1$/, "$2");
+    if (m[1]) list.push((cur = {}));
+    if (cur) cur[m[2]] = value;
+  }
+  const out = [];
+  const seen = new Set();
+  for (const row of list) {
+    if (!row.model || row.input === undefined) continue;
+    const label = row.model.replace(/\[\^[^\]]*\]/g, "").trim();
+    const key = copModelKey(label);
+    // 한 모델에 등급이 둘(Default · Long context)이면 기본 등급을 쓴다
+    if (!key || seen.has(key) || (row.tier && !/default/i.test(row.tier) && list.some((x) => x !== row && x.model === row.model && /default/i.test(x.tier || "")))) continue;
+    seen.add(key);
+    const input = money(row.input);
+    out.push({ key, label, in: input, cache: /^\$/.test(row.cached_input || "") ? money(row.cached_input) : input, out: money(row.output), cw: money(row.cache_write) });
+  }
+  return out;
+}
+
+async function loadCopilotPrices(force = false) {
+  if (!force && cache.copPrices && Date.now() - cache.copAt < 20 * 3600000) return false;
+  if (cache.copLoading) return cache.copLoading;
+  cache.copLoading = (async () => {
+    try {
+      const response = await ownFetch(COPILOT_PRICE_URL);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const list = parseCopilotPrices(await response.text());
+      if (!list.length) throw new Error("빈 단가표");
+      cache.copPrices = list;
+      cache.copAt = Date.now();
+      state.cfg.copPriceSrc = { at: cache.copAt, error: null };
+      markDirty("cfg");
+      return true;
+    } catch (error) {
+      state.cfg.copPriceSrc = { ...(state.cfg.copPriceSrc || {}), error: String(error?.message || error) };
+      return false;
+    } finally {
+      cache.copLoading = null;
+    }
+  })();
+  return cache.copLoading;
+}
+
+// 모델 이름으로 깃허브 단가표에서 찾는다. 날짜·preview 같은 꼬리는 떼어 보며 찾는다.
+function copilotPriceLookup(model) {
+  const list = cache.copPrices || [];
+  if (!list.length) return null;
+  let name = baseId(normModel(model));
+  for (let i = 0; i < 4 && name; i++) {
+    const key = copModelKey(name);
+    const hit = list.find((x) => x.key === key);
+    if (hit) return hit;
+    const next = name.replace(/[-_ ](preview|exp|experimental|latest|\d{4,}[\d-]*)$/, "");
+    if (next === name) break;
+    name = next;
+  }
+  return null;
+}
+const copRow = (hit) => ({ in: hit.in, cache: hit.cache, out: hit.out, cw: hit.cw });
+
 /* ───────────── 단가 자동 찾기 ───────────── */
 
 const PROVIDER_HINT = { vertex: "google/", deepseek: "deepseek/" };
@@ -1347,13 +1493,26 @@ function pricesFromCatalog(pricing) {
 
 const autoTried = new Map();
 async function ensurePrice(account, model) {
-  if (!account || account.type === "copilot" || !model || !state.cfg?.setup) return false;
+  if (!account || (account.type === "copilot" && !copTurns(account)) || !model || !state.cfg?.setup) return false;
   // 단가가 이미 있으면(가격표가 늦게 왔거나 다른 기기에서 적은 경우) 못 낸 기록을 다시 계산한다
   if (priceFor(account, model, Date.now())) return (repriceMissing(account.id), "have");
   const m = normModel(model);
   const key = `${account.id}|${m}`;
   if (Date.now() - (autoTried.get(key) || 0) < 3 * 3600000) return false;
   autoTried.set(key, Date.now());
+  if (account.type === "copilot") {
+    // 코파일럿은 깃허브가 공개한 단가표에서 먼저 찾고, 없을 때만 아래 가격표에서 찾는다
+    await loadCopilotPrices();
+    const gh = copilotPriceLookup(m);
+    if (gh && !priceFor(account, model, Date.now())) {
+      account.prices ||= [];
+      account.prices.push({ id: uid(), label: m, match: [m], exact: true, auto: true, src: `github:${gh.key}`, at: Date.now(), ...copRow(gh) });
+      account.missing = (account.missing || []).filter((x) => x !== m);
+      markDirty("cfg");
+      repriceMissing(account.id);
+      return "added";
+    }
+  }
   await loadOpenRouterModels();
   if (priceFor(account, model, Date.now())) return (repriceMissing(account.id), "have");
   const hit = catalogLookup(m, account.type);
@@ -1392,11 +1551,19 @@ function repriceMissing(acctId) {
 
 // 자동으로 만든 줄은 가격표가 바뀌면 따라 바꾼다 (직접 고친 줄은 그대로).
 function refreshAutoPrices() {
-  if (!cache.orModels) return;
   let changed = false;
   for (const account of state.cfg.accounts || []) {
     for (const row of account.prices || []) {
       if (!row.auto || row.manual) continue;
+      if (String(row.src || "").startsWith("github:")) {
+        const gh = (cache.copPrices || []).find((x) => `github:${x.key}` === row.src);
+        if (gh && ["in", "cache", "out", "cw"].some((k) => row[k] !== gh[k])) {
+          Object.assign(row, copRow(gh), { at: Date.now() });
+          changed = true;
+        }
+        continue;
+      }
+      if (!cache.orModels) continue;
       const hit = cache.orModels.find((x) => x.id === row.src) || catalogLookup(row.label, account.type);
       if (!hit) continue;
       const next = pricesFromCatalog(hit.pricing);
@@ -1412,8 +1579,10 @@ function refreshAutoPrices() {
 async function autoPriceAll(force = false) {
   if (!state.cfg?.setup) return;
   if (force) autoTried.clear();
+  const hasCop = (state.cfg.accounts || []).some((a) => copTurns(a) && ((a.groups || []).length || (a.prices || []).length));
+  const freshCop = hasCop ? await loadCopilotPrices(force) : false;
   const fresh = await loadOpenRouterModels(force);
-  if (fresh) refreshAutoPrices();
+  if (fresh || freshCop) refreshAutoPrices();
   const seen = new Set();
   for (const entry of state.log) {
     if (entry[E.usd] >= 0 || !entry[E.model]) continue;
@@ -1530,6 +1699,15 @@ function record(e) {
   const tier = e.tier === "flex" || e.tier === "priority" ? e.tier : null;
   const mult = tier ? tierMult(account, tier) : 1;
   if (tier) e.x = { ...(e.x || {}), tier, tm: mult };
+  // 코파일럿 연결로 쓴 기록: 크레딧으로 보여 주는 표시를 붙인다. 남은 크레딧이 없을 때 쓴 것은 따로 청구되는 턴.
+  const cop = copTurns(account);
+  if (cop) {
+    e.x = { ...(e.x || {}), cp: 1 };
+    const left = copAuto(account)?.balance;
+    if (left !== undefined && left <= 0 && copAllowance(account) > 0) e.x.co = 1;
+    // 방금 쓴 턴만 깃허브 잔액과 맞춰 본다(x.cq). 채팅방을 열 때 뒤늦게 적는 예전 답장은 깃허브가 이미 센 것이라 맞춰 볼 수 없다.
+    if (Date.now() - t < 5 * 60000) e.x.cq = 1;
+  }
   const dollars = costOf({ account, model: e.model, inp, cache: cached, cw, out, t, mult });
   const entry = [
     t,
@@ -1556,6 +1734,7 @@ function record(e) {
   notifyChange();
   checkAlerts(e.acct);
   if (dollars === null && account) ensurePrice(account, e.model).catch(() => {});
+  if (cop && e.x.cq) copCheckSoon(account);
   return entry;
 }
 
@@ -1579,6 +1758,7 @@ function upsertUsage(key, usage, meta) {
   entry[E.cw] = tokens.cw;
   entry[E.out] = tokens.out;
   entry[E.think] = tokens.think;
+  if (entry[E.x]?.cc) return (markDirty("log"), notifyChange(), entry); // 깃허브 잔액으로 확인한 값은 그대로 둔다
   const dollars = costOf({ account: acctById(entry[E.acct]), model, inp: tokens.inp, cache: tokens.cache, cw: tokens.cw, out: tokens.out, t: entry[E.t], mult: entry[E.x]?.tm ?? 1 });
   entry[E.usd] = dollars === null ? -1 : Math.round(dollars * 1e6) / 1e6;
   entry[E.krw] = dollars === null ? 0 : Math.round(dollars * state.cfg.fx.usd * 100) / 100;
@@ -2149,6 +2329,7 @@ async function marinaraBalance(account, force) {
 }
 
 async function fetchBalance(account, force = false) {
+  if (account.type === "copilot") return fetchCopilot(account);
   const viaMarinara = await marinaraBalance(account, force).catch((error) => {
     if (account.key) return null; // 내 키가 있으면 직접 묻기로 넘어간다
     throw error;
@@ -2259,25 +2440,119 @@ async function refreshBalances(force) {
     for (const account of [...state.cfg.accounts]) {
       if (!alive(account)) continue;
       if (account.mode !== "auto" || (!account.key && !(account.groups || []).length)) continue;
+      // 코파일럿은 마리나라 묶음으로는 잔액을 못 묻는다(토큰이 있어야 한다)
+      if (account.type === "copilot" && !account.key) continue;
       if (!force && account.auto?.at && Date.now() - account.auto.at < 2 * 60000) continue;
-      try {
-        const result = await fetchBalance(account, force);
-        if (!alive(account)) continue;
-        // 처음 받은 금액은 계좌 통화로 바꿔 적는다(잔액 알림이 같은 통화로 비교하게)
-        if (result.granted && !account.start) account.start = result.currency && result.currency !== (account.currency || "KRW") ? krwToAccount(toKrw(result.granted, result.currency), account) : result.granted;
-        account.auto = { ...result, at: Date.now(), error: "" };
-      } catch (error) {
-        if (!alive(account)) continue;
-        const message = String(error?.message || error);
-        account.auto = { ...(account.auto || {}), at: Date.now(), error: /Failed to fetch|NetworkError|Load failed/i.test(message) ? "사이트가 브라우저에서 잔액 묻는 걸 막아 뒀어요" : message };
-      }
-      checkAlerts(account.id);
+      await refreshAccount(account, force);
     }
     markDirty("cfg");
     notifyChange();
   } finally {
     refreshing = false;
   }
+}
+
+// 계좌 하나의 잔액을 묻고 적는다
+async function refreshAccount(account, force) {
+  const alive = () => state.cfg.accounts.includes(account);
+  try {
+    const result = await fetchBalance(account, force);
+    if (!alive()) return;
+    // 처음 받은 금액은 계좌 통화로 바꿔 적는다(잔액 알림이 같은 통화로 비교하게)
+    if (result.granted && !account.start) account.start = result.currency && result.currency !== (account.currency || "KRW") ? krwToAccount(toKrw(result.granted, result.currency), account) : result.granted;
+    account.auto = { ...result, at: Date.now(), error: "" };
+    if (copTurns(account)) copReconcile(account, result);
+  } catch (error) {
+    if (!alive()) return;
+    const message = String(error?.message || error);
+    account.auto = { ...(account.auto || {}), at: Date.now(), error: /Failed to fetch|NetworkError|Load failed/i.test(message) ? "사이트가 브라우저에서 잔액 묻는 걸 막아 뒀어요" : message };
+  }
+  checkAlerts(account.id);
+}
+
+/* ───────────── 코파일럿 턴을 깃허브 잔액과 맞춰 보기 ───────────── */
+// 턴이 끝나면 가계부가 토큰 × 단가로 먼저 계산해 적고("약"), 그 뒤 깃허브가 센 사용량이 늘어난 만큼을 그 턴의 값으로 고쳐 적는다.
+// 깃허브 사용량은 바로 오르지 않을 수 있어서 턴 뒤에 몇 번 더 묻는다. 그 사이 턴이 여럿이면 계산한 값의 비율대로 나눈다.
+// 늘어난 양이 계산한 값과 너무 다르면(5배 넘게) 다른 곳에서 쓴 것으로 보고 턴에는 적지 않는다.
+
+const copMonth = (t = Date.now()) => {
+  const d = new Date(t);
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}`;
+};
+const copPending = (account, now = Date.now()) => {
+  const from = Math.max(now - COP_GIVEUP, Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), 1));
+  return state.log.filter((e) => e[E.acct] === account.id && copPendE(e) && e[E.x].cq && e[E.t] >= from);
+};
+
+function copReconcile(account, result) {
+  const used = Number(result?.used);
+  if (!Number.isFinite(used)) return 0;
+  const month = copMonth();
+  const base = account.copRec;
+  const pending = copPending(account);
+  // 따로 청구되는 턴: 남은 크레딧이 없으면 확인 전인 턴에도 표시를 붙인다
+  if (result.balance <= 0 && copAllowance(account) > 0) for (const e of pending) e[E.x] = { ...e[E.x], co: 1 };
+  if (!base || base.m !== month || !(used >= base.used)) {
+    account.copRec = { m: month, used };
+    return 0;
+  }
+  const delta = used - base.used;
+  account.copRec = { m: month, used };
+  if (!(delta > 0.0005) || !pending.length) return 0;
+  const priced = pending.filter((e) => e[E.usd] > 0);
+  const est = priced.reduce((n, e) => n + e[E.usd] * 100, 0);
+  // 단가를 몰라 계산하지 못한 턴만 있으면 늘어난 만큼을 그대로 나눠 적는다
+  const list = priced.length ? priced : pending;
+  if (priced.length && (delta > est * 5 || delta < est / 5)) return 0;
+  for (const e of list) {
+    const share = priced.length ? (delta * e[E.usd] * 100) / est : delta / list.length;
+    const x = (e[E.x] = { ...e[E.x], cc: 1 });
+    if (e[E.usd] > 0) x.ce = e[E.usd];
+    e[E.usd] = Math.round(share * 1e4) / 1e6;
+    e[E.krw] = Math.round(e[E.usd] * state.cfg.fx.usd * 100) / 100;
+  }
+  markDirty("log");
+  return list.length;
+}
+
+// 턴 뒤에 깃허브에 다시 묻는 때(초). 새 턴이 오면 처음부터 다시 센다.
+const COP_CHECKS = [3, 20, 60, 180, 600, 1800];
+const copTimers = new Map();
+const copBusy = new Set();
+async function copCheckNow(account) {
+  if (!account || !copTurns(account) || !account.key || account.mode !== "auto" || copBusy.has(account.id)) return false;
+  copBusy.add(account.id);
+  try {
+    await refreshAccount(account, true);
+    markDirty("cfg");
+    notifyChange();
+  } finally {
+    copBusy.delete(account.id);
+  }
+  return true;
+}
+function copCheckSoon(account, step = 0) {
+  if (!account?.key || account.mode !== "auto") return;
+  const old = copTimers.get(account.id);
+  if (old) marinara.clearTimeout?.(old);
+  if (step >= COP_CHECKS.length) return void copTimers.delete(account.id);
+  const wait = (COP_CHECKS[step] - (step ? COP_CHECKS[step - 1] : 0)) * 1000;
+  copTimers.set(
+    account.id,
+    marinara.setTimeout(async () => {
+      copTimers.delete(account.id);
+      const live = acctById(account.id);
+      if (!live || !copPending(live).length) return;
+      await copCheckNow(live).catch(() => {});
+      if (copPending(live).length) copCheckSoon(live, step + 1);
+    }, wait),
+  );
+}
+// 확인 전인 영수증을 열면 그 자리에서 한 번 더 묻는다(너무 자주 묻지는 않게 10초 간격)
+function copCheckOnOpen(account) {
+  if (!account || !copPending(account).length) return;
+  if (Date.now() - (account.auto?.at || 0) < 10000) return;
+  copCheckNow(account).catch(() => {});
 }
 
 /* ───────────── 잔액 계산 ───────────── */
@@ -2333,7 +2608,7 @@ function spentKrw(acctId, from, to) {
   let sum = 0;
   for (const e of state.log) {
     if (e[E.t] < from || e[E.t] >= to || e[E.usd] < 0) continue;
-    if (acctId && e[E.acct] !== acctId) continue;
+    if (acctId ? e[E.acct] !== acctId : isCopE(e)) continue; // 모든 계좌 합계에 코파일럿 크레딧은 넣지 않는다
     sum += e[E.krw];
   }
   // 줄여 둔 오래된 날짜도 더한다
@@ -2474,7 +2749,7 @@ function spentBoth(acctId, from, to) {
   let dollars = 0;
   for (const e of state.log) {
     if (e[E.t] < from || e[E.t] >= to || !(e[E.usd] >= 0)) continue;
-    if (acctId && e[E.acct] !== acctId) continue;
+    if (acctId ? e[E.acct] !== acctId : isCopE(e)) continue; // 모든 계좌 합계에 코파일럿 크레딧은 넣지 않는다
     krw += Number(e[E.krw]) || 0;
     dollars += Number(e[E.usd]) || 0;
   }
@@ -2806,7 +3081,7 @@ function dayTotals(acctId, key) {
     let cached = 0;
     const by = {};
     for (const e of state.log) {
-      if (e[E.t] < from || e[E.t] >= to || (acctId && e[E.acct] !== acctId)) continue;
+      if (e[E.t] < from || e[E.t] >= to || (acctId ? e[E.acct] !== acctId : isCopE(e))) continue;
       if (e[E.usd] >= 0) {
         krw += Number(e[E.krw]) || 0;
         dollars += Number(e[E.usd]) || 0;
@@ -2928,7 +3203,7 @@ const dayTitle = (k, withWeek = true) => {
 function dayDetail(acctId, key) {
   const from = dayStart(key);
   const to = nextDayStart(key);
-  const entries = state.log.filter((e) => e[E.t] >= from && e[E.t] < to && (!acctId || e[E.acct] === acctId));
+  const entries = state.log.filter((e) => e[E.t] >= from && e[E.t] < to && (acctId ? e[E.acct] === acctId : !isCopE(e)));
   const packedBy = {};
   let packedSaved = 0;
   for (const [id, row] of Object.entries(state.days[key] || {})) {
@@ -3158,7 +3433,8 @@ function turnLine(g) {
   } else {
     const { level } = turnLevel(g);
     const tag = level === "hi" ? '<span class="akb-lchip is-hot">비쌈</span>' : level === "lo" ? '<span class="akb-lchip is-cheap">쌈</span>' : "";
-    amt = htmlNode("span.akb-tn-a.akb-num", `${tag}<b>${usd(sumUsd(g.entries))}</b> <span class="akb-lmt">${won(g.krw)}</span>${g.unpriced ? ' <small class="akb-lbad">일부 단가 없음</small>' : ""}`);
+    const money = isCopE(main) ? `<b>${copSumText(copSum(g.entries))}</b>` : `<b>${usd(sumUsd(g.entries))}</b> <span class="akb-lmt">${won(g.krw)}</span>`;
+    amt = htmlNode("span.akb-tn-a.akb-num", `${tag}${money}${g.unpriced ? ' <small class="akb-lbad">일부 단가 없음</small>' : ""}`);
   }
   node.append(when, what, amt);
   return node;
@@ -3181,7 +3457,7 @@ function looseLine(e) {
     clickable ? { role: "button", tabindex: "0", onClick: () => openReceipt(e[E.msg], e[E.chat]) } : null,
     h("span.akb-num.akb-tn-t", null, timeText(e[E.t])),
     h("span.akb-tn-w", null, h("b", null, title), h("small", null, sub.join(", "))),
-    htmlNode("span.akb-tn-a.akb-num", e[E.usd] < 0 ? "—" : `<b>${usd(e[E.usd])}</b> <span class="akb-lmt">${won(e[E.krw])}</span>`),
+    htmlNode("span.akb-tn-a.akb-num", e[E.usd] < 0 ? "—" : isCopE(e) ? `<b>${copSumText(copSum([e]))}</b>` : `<b>${usd(e[E.usd])}</b> <span class="akb-lmt">${won(e[E.krw])}</span>`),
   );
   return node;
 }
@@ -3199,16 +3475,16 @@ function fixLine(fix) {
 }
 
 // 펼치는 줄(채팅방·답장 밖에서 쓴 돈)
-function foldRow(label, count, krw, dollars, open) {
-  return htmlNode(
-    "button.akb-cg",
-    `<span class="akb-cg-n"><b>${esc(label)}</b> <span class="akb-lmt">${esc(count)}</span></span><span class="akb-cg-a akb-num"><b>${usd(dollars)}</b><small>${won(krw)}</small></span>${CHEV(open)}`,
-  );
+function foldRow(label, count, amount, open) {
+  return htmlNode("button.akb-cg", `<span class="akb-cg-n"><b>${esc(label)}</b> <span class="akb-lmt">${esc(count)}</span></span><span class="akb-cg-a akb-num">${amount}</span>${CHEV(open)}`);
 }
 
 function dayList(account) {
   const wrap = h("div.akb-ldays");
   const entries = state.log.filter((e) => e[E.acct] === account.id);
+  // 코파일럿 계좌는 달러 대신 크레딧으로 적는다(한 달 크레딧을 넘겨 쓴 턴만 달러)
+  const cop = account.type === "copilot";
+  const copText = (list) => `<b>${copSumText(copSum(list))}</b>`;
   const fixes = state.fixes.filter((f) => f.acct === account.id);
   const days = new Map();
   const get = (k) => {
@@ -3225,7 +3501,7 @@ function dayList(account) {
   for (const f of fixes) get(dayKey(f.t)).fixes.push(f);
   const keys = [...days.keys()].sort().reverse();
   if (!keys.length) {
-    wrap.append(h("p.akb-lempty", null, "아직 기록이 없어요. 채팅을 하면 여기에 쌓여요."));
+    wrap.append(h("p.akb-lempty", null, cop && !(account.groups || []).length ? "계좌 설정에서 마리나라 연결을 묶으면, 그 연결로 쓴 턴이 여기에 쌓여요." : "아직 기록이 없어요. 채팅을 하면 여기에 쌓여요."));
     return wrap;
   }
   if (ui.dayFold?.size) {
@@ -3241,10 +3517,11 @@ function dayList(account) {
     const krw = allTurns.reduce((n, g) => n + g.krw, 0) + sumKrw(d.loose);
     const dollars = allTurns.reduce((n, g) => n + sumUsd(g.entries), 0) + sumUsd(d.loose);
     const count = allTurns.length + d.loose.length;
+    const dayEntries = [...allTurns.flatMap((g) => g.entries), ...d.loose];
     const open = ui.dayFold.has(k) ? ui.dayFold.get(k) : k === todayK;
     const toggle = () => (ui.dayFold.set(k, !open), renderPanel());
     if (!open) {
-      const stub = htmlNode("button.akb-lstub", `<b>${esc(dayTitle(k, false))}</b><span class="akb-lmt">${count}건</span><span class="akb-num"><b>${usd(dollars)}</b> <span class="akb-lmt">(${won(krw)})</span></span>${CHEV(false)}`);
+      const stub = htmlNode("button.akb-lstub", `<b>${esc(dayTitle(k, false))}</b><span class="akb-lmt">${count}건</span><span class="akb-num">${cop ? copText(dayEntries) : `<b>${usd(dollars)}</b> <span class="akb-lmt">(${won(krw)})</span>`}</span>${CHEV(false)}`);
       stub.type = "button";
       stub.dataset.day = k;
       stub.addEventListener("click", toggle);
@@ -3261,7 +3538,7 @@ function dayList(account) {
       const copen = ui.chatFold.has(id) ? ui.chatFold.get(id) : i === 0;
       const ckrw = list.reduce((n, g) => n + g.krw, 0);
       const cusd = list.reduce((n, g) => n + sumUsd(g.entries), 0);
-      const row = foldRow(chatName(chat), `${list.length}턴`, ckrw, cusd, copen);
+      const row = foldRow(chatName(chat), `${list.length}턴`, cop ? copText(list.flatMap((g) => g.entries)) : `<b>${usd(cusd)}</b><small>${won(ckrw)}</small>`, copen);
       row.type = "button";
       row.addEventListener("click", () => (ui.chatFold.set(id, !copen), renderPanel()));
       slip.append(row);
@@ -3275,7 +3552,7 @@ function dayList(account) {
     if (d.loose.length) {
       const id = `${k}|loose`;
       const lopen = ui.chatFold.get(id) === true;
-      const row = foldRow("답장 밖에서 쓴 돈", `${d.loose.length}번`, sumKrw(d.loose), sumUsd(d.loose), lopen);
+      const row = foldRow(cop ? "답장 밖에서 쓴 크레딧" : "답장 밖에서 쓴 돈", `${d.loose.length}번`, cop ? copText(d.loose) : `<b>${usd(sumUsd(d.loose))}</b><small>${won(sumKrw(d.loose))}</small>`, lopen);
       row.type = "button";
       row.classList.add("is-loose");
       row.addEventListener("click", () => (ui.chatFold.set(id, !lopen), renderPanel()));
@@ -3291,7 +3568,7 @@ function dayList(account) {
       for (const f of d.fixes.slice().sort((a, b) => b.t - a.t)) box.append(fixLine(f));
       slip.append(box);
     }
-    slip.append(h("div.akb-ldots"), htmlNode("div.akb-lslip-sum", `<span>하루 합계</span><span class="akb-num">${pairHtml(krw, dollars)}</span>`));
+    slip.append(h("div.akb-ldots"), htmlNode("div.akb-lslip-sum", `<span>하루 합계</span><span class="akb-num">${cop ? copText(dayEntries) : pairHtml(krw, dollars)}</span>`));
     wrap.append(slip);
   }
   if (keys.length > shown.length)
@@ -3385,13 +3662,19 @@ function copilotView(account) {
     for (const [model, count] of models) list.append(h("div.akb-lsl", null, h("span.akb-lsl-n", null, model), h("span.akb-lsl-w"), h("span.akb-lsl-a.akb-num", null, h("b", null, copAmount(account, count)))));
     box.append(list);
   }
+  if (!req) {
+    // 마리나라에서 이 계좌에 묶은 연결로 쓴 턴(날짜 → 채팅방 → 턴)
+    const turns = h("div.akb-lcopturns");
+    turns.innerHTML = kitSH("마리나라에서 쓴 턴", "violet");
+    box.append(turns, dayList(account));
+  }
   box.append(
     h(
       "p.akb-lfoot",
       null,
       req
         ? "코파일럿은 돈이 아니라 요청 횟수라서, 다른 계좌의 지출 합계와 달력에는 들어가지 않아요. 깃허브가 알려 주는 최근 기록만 볼 수 있어요."
-        : "코파일럿은 구독료에 들어 있는 크레딧이라서, 다른 계좌의 지출 합계와 달력에는 들어가지 않아요. 깃허브가 알려 주는 최근 기록만 볼 수 있어요.",
+        : "위쪽 숫자는 깃허브가 센 것이라 다른 곳(VS Code 등)에서 쓴 크레딧도 들어 있어요. 아래 턴 기록은 마리나라에서 쓴 것만이에요. 가계부가 먼저 계산해 적고(약), 깃허브 잔액이 줄어들면 그만큼으로 고쳐 적어요. 코파일럿 크레딧은 구독료에 들어 있어서 다른 계좌의 지출 합계와 달력에는 넣지 않아요.",
     ),
   );
   return box;
@@ -3622,7 +3905,7 @@ function groupSection(account) {
     groups.length ? chipsBox : h("p.akb-hint", null, cache.groups ? "마리나라에 등록된 연결 묶음이 아직 없어요." : "마리나라 연결 목록을 읽는 중…"),
     notes.length ? h("ul.akb-notes", null, ...notes.map((n) => h("li", null, n))) : null,
     loose.length ? [h("p.akb-hint", null, "묶음 밖에서 주소로 맞춘 연결:"), h("ul.akb-conns", null, ...loose.map((c) => h("li", null, h("b", null, c.name), h("small", null, c.model || c.provider))))] : null,
-    field("묶음도 주소도 안 맞는 연결은 이 계좌로", "프록시를 거쳐 쓰는 연결 등", switchBox(state.cfg.rest === account.id, (v) => ((state.cfg.rest = v ? account.id : null), saveCfg(), redraw()))),
+    account.type === "copilot" ? null : field("묶음도 주소도 안 맞는 연결은 이 계좌로", "프록시를 거쳐 쓰는 연결 등", switchBox(state.cfg.rest === account.id, (v) => ((state.cfg.rest = v ? account.id : null), saveCfg(), redraw()))),
   );
 }
 
@@ -3662,11 +3945,14 @@ const exactRowOf = (account, m) => (account.prices || []).find((r) => (r.exact |
 function priceSection(account) {
   const card = h("div.akb-card");
   const sec = h("section.akb-sec", null, frag(kitSH("단가 (100만 토큰당 달러)", "peach")).firstElementChild, card);
+  const cop = account.type === "copilot";
   card.append(
     h(
       "p.akb-hint.is-top",
       null,
-      `이 계좌로 들어오는 모델이 실제 이름 그대로 한 줄씩 나와요. 처음 보는 모델은 오픈라우터 공개 가격표에서 찾아 자동으로 채우고, 직접 고친 값은 자동으로 덮어쓰지 않아요. 생각 토큰은 출력 단가로 계산해요.${account.type === "deepseek" ? " 딥시크는 평일 피크 시간(한국 시간 10–13시, 15–19시)에 두 배로 계산해요." : ""}`,
+      cop
+        ? "이 계좌로 들어오는 모델이 한 줄씩 나와요. 깃허브가 공개한 코파일럿 단가표에서 찾아 자동으로 채우고, 직접 고친 값은 덮어쓰지 않아요. 달러로 계산한 뒤 1크레딧 = $0.01로 바꿔요."
+        : `이 계좌로 들어오는 모델이 실제 이름 그대로 한 줄씩 나와요. 처음 보는 모델은 오픈라우터 공개 가격표에서 찾아 자동으로 채우고, 직접 고친 값은 자동으로 덮어쓰지 않아요. 생각 토큰은 출력 단가로 계산해요.${account.type === "deepseek" ? " 딥시크는 평일 피크 시간(한국 시간 10–13시, 15–19시)에 두 배로 계산해요." : ""}`,
     ),
   );
   if (account.type === "vertex")
@@ -3678,12 +3964,13 @@ function priceSection(account) {
         chips([["global", "global"], ["regional", "지역 (us-central1 등)"]], account.region === "regional" ? "regional" : "global", (v) => ((account.region = v), saveCfg(), redraw())),
       ),
     );
-  const src = state.cfg.priceSrc || {};
+  const src = (cop ? state.cfg.copPriceSrc : state.cfg.priceSrc) || {};
+  if (cop && !cache.copPrices && !priceSection.askedCop) (priceSection.askedCop = true), loadCopilotPrices().then(() => softRedraw());
   card.append(
     h(
       "div.akb-psrc",
       null,
-      h("span", null, "가격 출처: ", h("b", null, "오픈라우터 공개 가격표"), src.at ? ` · ${dateText(src.at)} ${timeText(src.at)} 받음` : " · 아직 못 받음", src.error && !cache.orModels ? h("em.akb-bad", null, ` (못 받았어요: ${src.error})`) : null),
+      h("span", null, "가격 출처: ", h("b", null, cop ? "깃허브 코파일럿 단가표" : "오픈라우터 공개 가격표"), src.at ? ` · ${dateText(src.at)} ${timeText(src.at)} 받음` : " · 아직 못 받음", src.error && !(cop ? cache.copPrices : cache.orModels) ? h("em.akb-bad", null, ` (못 받았어요: ${src.error})`) : null),
       h(
         "button.akb-linkbtn",
         {
@@ -3762,7 +4049,7 @@ function priceSection(account) {
           )
         : null;
     const borrowed = kind === "base" && pattern && (pattern.exact || pattern.auto) ? pattern.label : null;
-    const note = { none: "가격표에 없어요. 적어 주세요", man: null, auto: "오픈라우터 가격표", own: "직접 추가한 모델", base: borrowed ? `「${borrowed}」 값을 같이 써요` : `기준일 ${PRICE_DATE}` }[kind];
+    const note = { none: "가격표에 없어요. 적어 주세요", man: null, auto: String(exact?.src || "").startsWith("github:") ? "깃허브 단가표" : "오픈라우터 가격표", own: "직접 추가한 모델", base: borrowed ? `「${borrowed}」 값을 같이 써요` : `기준일 ${PRICE_DATE}` }[kind];
     table.append(
       h(
         "tr" + (exact && ui.focusPrice === exact.id ? ".is-focus" : ""),
@@ -3893,6 +4180,10 @@ function accountSettings(account, close) {
     box.append(groupSection(account));
     box.append(priceSection(account));
     if (tierSupported(account)) box.append(tierSection(account));
+  } else if (copTurns(account)) {
+    // 1.3.10: 크레딧 방식 코파일럿도 마리나라 연결을 묶어 턴마다 계산한다
+    box.append(groupSection(account));
+    box.append(priceSection(account));
   }
   box.append(
     h(
@@ -4635,7 +4926,11 @@ function receiptBalance(account) {
   if (!account) return null;
   if (account.type === "copilot") {
     const left = copAuto(account)?.balance;
-    return left === undefined ? null : { name: account.name, text: copAmount(account, left), other: copIsReq(account) ? "남은 요청" : "남음", pct: null, low: false };
+    if (left === undefined) return null;
+    if (copIsReq(account)) return { name: account.name, text: copAmount(account, left), other: "남은 요청", pct: null, low: false };
+    // 크레딧은 숫자만: "남은 / 한 달 크레딧"
+    const all = copAllowance(account);
+    return { name: account.name, text: all > 0 ? `${crd(left)} / ${num(all)}` : crd(left), other: "", pct: all > 0 ? clamp((left / all) * 100, 0, 100) : null, low: false, cop: true };
   }
   const bal = balanceOf(account);
   if (!bal) return null;
@@ -4653,7 +4948,12 @@ function receiptData({ main, swipes, peek, chatId }) {
   const mv = entryView(main);
   const turnId = main[E.turn];
   const group = turnId ? state.log.filter((e) => e[E.turn] === turnId && e !== main && e[E.kind] !== "chat") : [];
-  const turn = [main, ...group];
+  const whole = [main, ...group];
+  // 코파일럿 크레딧으로 낸 것과 돈으로 낸 것은 섞어 더하지 않는다. 이 영수증은 답장과 같은 쪽만 더하고, 다른 쪽은 따로 한 줄로 적는다.
+  const isCr = (e) => isCopE(e) && !copOverE(e);
+  const cop = isCopE(main) ? (copOverE(main) ? "over" : "crd") : null;
+  const mine = (e) => isCr(e) === isCr(main);
+  const turn = whole.filter(mine);
   const parts = turn.map(entryParts);
   const rate = mv.rate || state.cfg.fx.usd || 1;
   const sumK = (k) => parts.reduce((n, p) => n + p.krw[k], 0);
@@ -4671,10 +4971,30 @@ function receiptData({ main, swipes, peek, chatId }) {
   // 리롤: 이 자리의 다른 답장과 그때 같이 돈 에이전트 등
   const others = swipes.filter((s) => s !== main);
   let rrKrw = 0;
+  const rrAll = [];
   for (const s of others) {
-    rrKrw += entryKrw(s);
-    if (s[E.turn]) for (const e of state.log) if (e[E.turn] === s[E.turn] && e[E.kind] !== "chat") rrKrw += entryKrw(e);
+    rrAll.push(s);
+    if (s[E.turn]) for (const e of state.log) if (e[E.turn] === s[E.turn] && e[E.kind] !== "chat") rrAll.push(e);
   }
+  for (const e of rrAll) if (mine(e)) rrKrw += entryKrw(e);
+  // 다른 쪽으로 낸 몫(같은 턴과 리롤): 크레딧 영수증이면 다른 계좌의 돈, 돈 영수증이면 코파일럿 크레딧
+  const foreign = [...whole, ...rrAll].filter((e) => !mine(e) && e[E.usd] > 0);
+  const otherText = !foreign.length ? "" : isCr(main) ? `다른 계좌 ${usd(foreign.reduce((n, e) => n + e[E.usd], 0))}` : `코파일럿 ${copSumText(copSum(foreign))}`;
+  // 코파일럿 턴: 깃허브 잔액으로 확인했는지
+  const copList = cop ? [...turn, ...rrAll.filter(mine)].filter(isCopE) : [];
+  const pend = copList.some(copPendE);
+  const account0 = mv.account;
+  const canCheck = pend && !!account0?.key && account0.mode === "auto" && copList.some((e) => copPendE(e) && e[E.x].cq && state.log.includes(e) && Date.now() - e[E.t] < COP_GIVEUP);
+  // 테이프에 적는 짧은 글(text)과, 글로 복사할 때 쓰는 풀어 쓴 말(say)
+  const copNote = !cop
+    ? null
+    : pend
+      ? canCheck
+        ? { k: "wait", text: `${cop === "over" ? "예상 금액" : "예상 크레딧"} · 확인 중`, say: "가계부가 계산한 예상값이에요 (깃허브에 확인하는 중)" }
+        : { k: "none", text: `${cop === "over" ? "예상 금액" : "예상 크레딧"} · 확인 못 함`, say: "가계부가 계산한 예상값이에요 (깃허브에서 확인하지 못함)" }
+      : copList.some((e) => e[E.x]?.cc)
+        ? { k: "ok", text: "꾹! 확인 끝 ♪", say: "깃허브 잔액이 줄어든 만큼으로 확인한 값이에요" }
+        : null;
   const rrBefore = others.every((s) => s[E.t] <= main[E.t]);
   // 평소와 견주기
   const g = turnGroups(turnId ? state.log.filter((e) => e[E.turn] === turnId) : [main]).groups[0];
@@ -4704,7 +5024,7 @@ function receiptData({ main, swipes, peek, chatId }) {
   if (mp.think > 0) stepOf("think", "생각하기", "쓰기 전에 혼자 정리", [main], mp.think);
   stepOf("write", "답장 쓰기", "실제로 보이는 답장 글", [main], mp.krw.out - mp.think);
   // 답장 말고 같이 돈 호출(에이전트·삽화·기억서재·다른 확장)은 한 줄로 모은다. 무엇이 돌았는지는 아래 작은 글씨로.
-  const byKind = (kind) => group.filter((e) => kindOf(e) === kind);
+  const byKind = (kind) => group.filter((e) => mine(e) && kindOf(e) === kind);
   const helpers = ["agent", "art", "memory", "ext", "gap"].flatMap(byKind);
   if (helpers.length) {
     const bits = [];
@@ -4722,10 +5042,26 @@ function receiptData({ main, swipes, peek, chatId }) {
     if (noPrice.length && noPrice.length < helpers.length) bits.push(`단가 없는 호출 ${noPrice.length}개`);
     stepOf("agent", "에이전트", bits.join(" · "), helpers, helpers.reduce((n, e) => n + entryKrw(e), 0));
   }
+  // 금액 적는 법: 보통은 "$0.12"와 "(170원)", 코파일럿 크레딧 턴은 "12 크레딧"만, 한 달 크레딧을 넘겨 쓴 턴은 달러만
+  const fmt = (krw) => {
+    const dollars = krw / rate;
+    if (cop === "crd") return { big: `${crd(dollars * 100)} 크레딧`, small: "" };
+    return { big: usd(dollars), small: cop ? "" : won(krw) };
+  };
+  // 크레딧은 소수 한 자리로 적어서, 줄마다 따로 반올림하면 더한 값이 합계와 0.1 어긋날 수 있다. 합계에 맞게 나눠 적는다.
+  if (cop === "crd") {
+    const fit = (list) => {
+      const out = crdFit(list.map((r) => (r.krw / rate) * 100), (turnKrw / rate) * 100);
+      if (out) list.forEach((r, i) => (r.big = `${out[i]} 크레딧`));
+    };
+    fit(rows);
+    if (!steps.some((s) => s.unpriced)) fit(steps);
+  }
   return {
     main, mv, swipes, peek, chatId, group, rows, rate, save, turnKrw, turnUsd: turnKrw / rate, rrCount: others.length, rrKrw, rrUsd: rrKrw / rate, rrBefore,
     allKrw: turnKrw + rrKrw, allUsd: (turnKrw + rrKrw) / rate, lv, base, truncated, bal, mood, bubble, chips, steps, unpriced,
     tok: rows.reduce((n, r) => n + r.tok, 0), noTurn: !turnId,
+    cop, pend, canCheck, copNote, otherText, fmt,
   };
 }
 
@@ -4733,11 +5069,11 @@ function receiptData({ main, swipes, peek, chatId }) {
 function savingTips(d) {
   const tips = [];
   const rate = d.rate;
-  const P = (krw) => `<b>${usd(krw / rate)}</b> <small>(${won(krw)})</small>`;
-  const B = (krw) => `${usd(krw / rate)} (${won(krw)})`;
+  const P = (krw) => (d.cop ? `<b>${d.fmt(krw).big}</b>` : `<b>${usd(krw / rate)}</b> <small>(${won(krw)})</small>`);
+  const B = (krw) => (d.cop ? d.fmt(krw).big : `${usd(krw / rate)} (${won(krw)})`);
   const chatId = d.chatId;
   const turnIds = new Set(state.log.filter((e) => e[E.chat] === chatId && e[E.turn]).map((e) => e[E.turn]));
-  const all = turnGroups(state.log.filter((e) => e[E.chat] === chatId || (e[E.turn] && turnIds.has(e[E.turn])))).groups.filter((g) => g.chat === chatId && !g.unpriced && g.krw > 0);
+  const all = turnGroups(state.log.filter((e) => e[E.chat] === chatId || (e[E.turn] && turnIds.has(e[E.turn])))).groups.filter((g) => g.chat === chatId && !g.unpriced && g.krw > 0 && (!d.cop || isCopE(g.main)));
   all.sort((a, b) => b.t - a.t);
   // 이번 턴 캐시 미스
   const mv = d.mv;
@@ -4773,7 +5109,7 @@ function savingTips(d) {
     const avgThink = think / recent.length;
     const avgTurn = turnSum / recent.length;
     if (avgThink > 0 && avgThink / avgTurn >= 0.15)
-      tips.push({ v: avgThink / 2, h: "생각을 줄이면 아껴요", basis: `최근 ${recent.length}턴 분석`, body: `생각하기가 턴마다 평균 ${P(avgThink)}으로 한 턴 돈의 ${Math.round((avgThink / avgTurn) * 100)}%예요. 연결 설정의 <b>Reasoning Effort</b>를 한 단계 낮추면 생각이 절반쯤 줄어요.`, badge: `턴마다 약 ${B(avgThink / 2)} 아껴요` });
+      tips.push({ v: avgThink / 2, h: "생각을 줄이면 아껴요", basis: `최근 ${recent.length}턴 분석`, body: `생각하기가 턴마다 평균 ${P(avgThink)}으로 한 턴${d.cop ? "" : " 돈"}의 ${Math.round((avgThink / avgTurn) * 100)}%예요. 연결 설정의 <b>Reasoning Effort</b>를 한 단계 낮추면 생각이 절반쯤 줄어요.`, badge: `턴마다 약 ${B(avgThink / 2)} 아껴요` });
   }
   // 대화 기록이 길어짐(최근 2주)
   const twoWeeks = all.filter((g) => g.t > Date.now() - 14 * 86400000).sort((a, b) => a.t - b.t);
@@ -4808,7 +5144,7 @@ function savingTips(d) {
     }
     const total = last50.reduce((n, g) => n + g.krw, 0);
     if (rrN && total > 0 && rr / total >= 0.15)
-      tips.push({ v: rr / rrN / 4, h: "리롤에 돈이 꽤 나갔어요", basis: `이 채팅 최근 ${last50.length}턴`, body: `리롤로 쓴 돈이 ${P(rr)}, 이 채팅 돈의 <b>${Math.round((rr / total) * 100)}%</b>예요. 몇 글자만 고치고 싶을 땐 리롤 대신 답장을 직접 고치면 0원이에요.`, badge: `리롤 한 번에 평균 ${B(rr / rrN)}` });
+      tips.push({ v: rr / rrN / 4, h: d.cop ? "리롤에 크레딧이 꽤 나갔어요" : "리롤에 돈이 꽤 나갔어요", basis: `이 채팅 최근 ${last50.length}턴`, body: d.cop ? `리롤로 쓴 크레딧이 ${P(rr)}, 이 채팅의 <b>${Math.round((rr / total) * 100)}%</b>예요. 몇 글자만 고치고 싶을 땐 리롤 대신 답장을 직접 고치면 크레딧이 안 들어요.` : `리롤로 쓴 돈이 ${P(rr)}, 이 채팅 돈의 <b>${Math.round((rr / total) * 100)}%</b>예요. 몇 글자만 고치고 싶을 땐 리롤 대신 답장을 직접 고치면 0원이에요.`, badge: `리롤 한 번에 평균 ${B(rr / rrN)}` });
   }
   tips.sort((a, b) => b.v - a.v);
   if (!tips.length && recent.length >= 5) tips.push({ good: true, h: "지금 아주 알뜰해요!", basis: `최근 ${recent.length}턴 분석`, body: "캐시도 잘 되고 있고, 평소보다 많이 쓴 턴도 없어요. 지금처럼 쓰면 돼요." });
@@ -4850,21 +5186,26 @@ function cardHtml(d, { phone = false, dark = false, loading = false, empty = "" 
       const w = Math.max(6, (r.krw / max) * 100);
       const memo =
         r.k === "cr" && d.save >= 0.05
-          ? `<span class="akb-rc-memo" style="${w > 38 ? `left:calc(${w.toFixed(1)}% - 40px);top:-15px` : `left:calc(${w.toFixed(1)}% + 8px);top:-1px`}">${kitArrow(dark ? "#f0a3b6" : "#e48aa0", w > 38)} ${won(d.save)} 할인!</span>`
+          ? `<span class="akb-rc-memo" style="${w > 38 ? `left:calc(${w.toFixed(1)}% - 40px);top:-15px` : `left:calc(${w.toFixed(1)}% + 8px);top:-1px`}">${kitArrow(dark ? "#f0a3b6" : "#e48aa0", w > 38)} ${d.cop === "crd" ? crd((d.save / d.rate) * 100) : d.cop ? usd(d.save / d.rate) : won(d.save)} 할인!</span>`
           : "";
-      return `<div class="akb-rc-row"><div><div class="akb-rc-k" style="color:${c[2]}">${KIT_COLORS[r.k].k}</div><div class="akb-rc-t">${num(r.tok)} tok</div></div><div class="akb-rc-barw">${kitBar(c, w)}${memo}</div><div class="akb-rc-amt"><b>${usd(r.usd)}</b><div class="akb-rc-t">${won(r.krw)}</div></div></div>`;
+      return `<div class="akb-rc-row"><div><div class="akb-rc-k" style="color:${c[2]}">${KIT_COLORS[r.k].k}</div><div class="akb-rc-t">${num(r.tok)} tok</div></div><div class="akb-rc-barw">${kitBar(c, w)}${memo}</div><div class="akb-rc-amt${d.cop ? " is-one" : ""}"><b>${r.big || d.fmt(r.krw).big}</b>${d.cop ? "" : `<div class="akb-rc-t">${won(r.krw)}</div>`}</div></div>`;
     })
     .join("");
   const chipHtml = d.chips.length
     ? `<div class="akb-rc-chips">${d.chips.map((c) => `<span class="akb-rc-chip${c.k === "cut" || c.k === "warn" ? " is-warn" : c.k === "tier" ? " is-tier" : ""}">${c.k === "time" ? RC_CLOCK : c.k === "cut" ? RC_SCIS_SM : ""}${esc(c.text)}</span>`).join("")}</div>`
     : "";
   const rr = d.rrCount
-    ? `<div class="akb-rc-rr"><div><span>이번 답장</span><span>${kitPair(d.turnUsd, d.turnKrw)}</span></div><div><span>${d.rrBefore ? "앞서" : "다른"} 리롤 ${d.rrCount}번</span><span>${kitPair(d.rrUsd, d.rrKrw)}</span></div></div>${kitDash(4)}`
+    ? `<div class="akb-rc-rr"><div><span>이번 답장</span><span>${rcPair(d, d.turnKrw)}</span></div><div><span>${d.rrBefore ? "앞서" : "다른"} 리롤 ${d.rrCount}번</span><span>${rcPair(d, d.rrKrw)}</span></div></div>${kitDash(4)}`
     : "";
-  const total = `<div class="akb-rc-tot"><span class="akb-rc-totk"><span class="akb-rc-totbg"></span><span>합계</span></span><span class="akb-rc-totv">${kitRing()}<b>${usd(d.allUsd)}</b><span class="akb-rc-totw"><span>(</span>${won(d.allKrw)}<span>)</span></span></span></div>`;
+  const totalNum = d.cop ? `<b>${d.pend ? "약 " : ""}${d.fmt(d.allKrw).big}</b>` : `<b>${usd(d.allUsd)}</b><span class="akb-rc-totw"><span>(</span>${won(d.allKrw)}<span>)</span></span>`;
+  const notes = [];
+  if (d.cop === "over") notes.push(`<div class="akb-rc-note is-over">한 달 크레딧을 다 써서 따로 청구돼요</div>`);
+  if (d.copNote) notes.push(`<div class="akb-rc-note is-${d.copNote.k}" title="${esc(d.copNote.say)}">${kitPawTape(d.copNote.text, d.copNote.k)}</div>`);
+  if (d.otherText) notes.push(`<div class="akb-rc-note is-other">+ ${d.otherText}</div>`);
+  const total = `<div class="akb-rc-tot${d.cop ? " is-cop" : ""}"><span class="akb-rc-totk"><span class="akb-rc-totbg"></span><span>합계</span></span><span class="akb-rc-totv">${kitRing()}${totalNum}</span></div>${notes.join("")}`;
   const b = d.bal;
   const bal = b
-    ? `${kitDash(8)}<div class="akb-rc-bal"><span class="akb-rc-mt">${esc(b.name)} 잔액${b.low ? kitFaceBat : ""}</span><span>${b.text} <span class="akb-rc-mt">(${b.other})</span></span></div>${b.pct !== null ? kitBalBar(b.pct, b.low) : ""}`
+    ? `${kitDash(8)}<div class="akb-rc-bal"><span class="akb-rc-mt">${esc(b.cop ? "코파일럿" : b.name)} 잔액${b.low ? kitFaceBat : ""}</span><span>${b.text}${b.other ? ` <span class="akb-rc-mt">(${b.other})</span>` : ""}</span></div>${b.pct !== null ? (b.cop ? kitPill(b.pct, "#cfe8f5", "akb-balbar") : kitBalBar(b.pct, b.low)) : ""}`
     : "";
   return `${head}${kitBearBox(d.mood, d.bubble)}<span class="akb-rc-star">${kitStar}</span>
 <div class="akb-rc-h1">${dateText(d.main[E.t])} ${timeText(d.main[E.t])}</div>
@@ -4872,6 +5213,9 @@ function cardHtml(d, { phone = false, dark = false, loading = false, empty = "" 
 <div class="akb-rc-rows">${rows}</div>${kitDash(2)}${rr}${total}${bal}
 <div class="akb-rc-cut">${kitScis}<i></i><button type="button" class="akb-rc-more" data-act="more">자세히 보기 ${kitChev(false)}</button><i></i></div></div>`;
 }
+
+// "$0.12 (170원)" 또는 "12 크레딧"
+const rcPair = (d, krw) => (d.cop ? `<b class="akb-num">${d.fmt(krw).big}</b>` : kitPair(krw / d.rate, krw));
 
 // 곰돌이 + 말풍선(종이 위에 얹힘)
 const kitBearBox = (mood, text) => `<span class="akb-rc-bubble">${kitBubble(text, mood)}</span><span class="akb-rc-bear">${kitBear(mood)}</span>`;
@@ -4883,7 +5227,7 @@ function stepsHtml(d) {
       const c = st.c;
       const amt = s.unpriced
         ? `<span class="akb-rd-am"><b class="akb-rd-bad">단가 없음</b><button type="button" class="akb-rd-link" data-act="price" data-i="${i}">단가 적기</button></span>`
-        : `<span class="akb-rd-am">${usd(s.usd)}<small>${won(s.krw)}</small></span>`;
+        : `<span class="akb-rd-am">${s.big || d.fmt(s.krw).big}${d.cop ? "" : `<small>${won(s.krw)}</small>`}</span>`;
       return `<div class="akb-rd-st"><span class="akb-rd-ic">${stepIcon(st)}</span><span><div class="akb-rd-nm" style="color:${c[2]}">${CIRCLED[i] || ""} ${esc(s.name)}</div><div class="akb-rd-ex">${esc(s.sub)}</div></span>${amt}</div>`;
     })
     .join("");
@@ -4909,10 +5253,10 @@ function breakdownHtml(d) {
       const w = (r.tokens / maxTok) * 100;
       // 캐시로 읽은 부분은 빗금, 새로 읽은 부분은 꽉 찬 색
       const cw = r.tokens ? (r.cached / r.tokens) * w : 0;
-      return `<div class="akb-rd-src"><span class="akb-rd-srcn"><b><i style="background:${col}"></i>${SECTION[r.cat].label}</b><small>${num(r.tokens)} tok</small></span><span class="akb-rd-srcbar"><u style="width:${cw.toFixed(1)}%;--c:${col}"></u><s style="left:${cw.toFixed(1)}%;width:${(w - cw).toFixed(1)}%;background:${col}"></s></span><span class="akb-rd-srcw">${won(r.krw)}<small>${r.fresh <= 1 ? "전부 캐시" : r.cached <= 1 ? "전부 새로" : `${num(r.fresh)} 새로`}</small></span></div>`;
+      return `<div class="akb-rd-src"><span class="akb-rd-srcn"><b><i style="background:${col}"></i>${SECTION[r.cat].label}</b><small>${num(r.tokens)} tok</small></span><span class="akb-rd-srcbar"><u style="width:${cw.toFixed(1)}%;--c:${col}"></u><s style="left:${cw.toFixed(1)}%;width:${(w - cw).toFixed(1)}%;background:${col}"></s></span><span class="akb-rd-srcw">${d.cop ? d.fmt(r.krw).big : won(r.krw)}<small>${r.fresh <= 1 ? "전부 캐시" : r.cached <= 1 ? "전부 새로" : `${num(r.fresh)} 새로`}</small></span></div>`;
     })
     .join("");
-  return `${head}${legend}${rows}<p class="akb-rd-hint">요소별 금액은 실제로 보낸 프롬프트를 나눠서 어림한 값이에요. 합계는 정확해요.</p>`;
+  return `${head}${legend}${rows}<p class="akb-rd-hint">요소별 금액은 실제로 보낸 프롬프트를 나눠서 어림한 값이에요.${d.cop && d.pend ? "" : " 합계는 정확해요."}</p>`;
 }
 
 function detailHtml(d) {
@@ -4923,11 +5267,19 @@ function detailHtml(d) {
   const note = d.noTurn && (x.old || x.b) ? `<p class="akb-rd-hint">이 답장은 이 기기에서 보낸 게 아니어서 에이전트·기억서재 몫은 나눠 볼 수 없어요.</p>` : "";
   return `${kitTapes()}<div class="akb-rd-top"><div><b>${dateText(m[E.t])} ${timeText(m[E.t])}</b><small>${esc(chatName(d.chatId))} · ${esc(shortModel(m[E.model]))}</small></div><button type="button" class="akb-rd-x" data-act="close" aria-label="닫기">×</button></div>
 ${kitSH("곰돌이가 한 일, 순서대로", "pink")}${stepsHtml(d)}
-<div class="akb-rd-sum"><span>모두 합쳐서</span><span>${kitPair(d.turnUsd, d.turnKrw)}</span></div>
-${d.rrCount ? `<div class="akb-rd-sum is-sub"><span>${d.rrBefore ? "앞서" : "다른"} 리롤 ${d.rrCount}번까지 합치면</span><span>${kitPair(d.allUsd, d.allKrw)}</span></div>` : ""}${note}
+<div class="akb-rd-sum"><span>모두 합쳐서</span><span>${d.cop && d.pend ? "약 " : ""}${rcPair(d, d.turnKrw)}</span></div>
+${d.rrCount ? `<div class="akb-rd-sum is-sub"><span>${d.rrBefore ? "앞서" : "다른"} 리롤 ${d.rrCount}번까지 합치면</span><span>${rcPair(d, d.allKrw)}</span></div>` : ""}${d.otherText ? `<div class="akb-rd-sum is-sub"><span>이 턴에 같이 나간 것</span><span>${d.otherText}</span></div>` : ""}${rdNotes(d)}${note}
 ${tips.length ? tipHtml(tips[0], moreTips) : ""}
 ${breakdownHtml(d)}
 <div class="akb-rd-acts"><button type="button" class="is-ghost" data-act="copy">글로 복사</button><button type="button" class="is-primary" data-act="ledger">가계부에서 보기 →</button></div>`;
+}
+
+// 자세히 보기의 코파일럿 안내: 따로 청구되는 턴인지, 깃허브 잔액으로 확인했는지
+function rdNotes(d) {
+  const out = [];
+  if (d.cop === "over") out.push(`<p class="akb-rd-hint akb-rc-note is-over">한 달 크레딧을 다 써서 따로 청구돼요</p>`);
+  if (d.copNote) out.push(`<div class="akb-rc-note is-${d.copNote.k}" title="${esc(d.copNote.say)}">${kitPawTape(d.copNote.text, d.copNote.k)}</div>`);
+  return out.join("");
 }
 
 /* ── 열고 닫기 ── */
@@ -4973,6 +5325,7 @@ async function openReceipt(msgId, chatId, mainKey = null, anchor = null) {
     const out = outTokens(info);
     const dollars = costOf({ account, model: info.model, inp, cache: cachedTok, cw: Number(info.tokensCacheWritePrompt) || 0, out, t: Date.now() });
     main = [Date.now(), acct, "chat", info.model || "", inp, cachedTok, Number(info.tokensCacheWritePrompt) || 0, out, Number(info.tokensReasoning) || 0, dollars ?? -1, dollars === null ? 0 : dollars * state.cfg.fx.usd, "tmp", chatId, msgId, "", null, { d: info.durationMs, f: info.finishReason, r: info.requestCount, c: info.tokensContext, old: 1 }];
+    if (copTurns(account)) main[E.x] = { ...(main[E.x] || {}), cp: 1, ...(copAuto(account)?.balance <= 0 && copAllowance(account) > 0 ? { co: 1 } : {}) };
   }
   if (!slot.isConnected) return;
   if (!main) {
@@ -5102,10 +5455,33 @@ function closeReceipt() {
 function renderReceipt(slot, ctx) {
   const d = receiptData(ctx);
   RC.ctx = d;
+  RC.slot = slot;
+  RC.sig = receiptSig(d);
   slot.innerHTML = cardHtml(d, { phone: RC.mode === "sheet", dark: ui.receipt?.classList.contains("akb-dark") });
   fitMemo(slot);
   placeReceipt();
+  // 아직 깃허브에 확인 전인 코파일럿 턴이면 열자마자 한 번 더 묻는다. 확인되면 열린 영수증이 그 자리에서 바뀐다.
+  if (d.canCheck) copCheckOnOpen(d.mv.account);
 }
+
+// 열려 있는 코파일럿 영수증은 값이 바뀌면(깃허브 확인·잔액) 다시 그린다
+const receiptSig = (d) => `${d.cop}|${d.pend}|${d.copNote?.k}|${Math.round(d.allKrw * 100)}|${d.bal?.text}|${d.otherText}`;
+listeners.add(() => {
+  const old = RC.ctx;
+  if (!old?.cop || !ui.receipt?.isConnected) return;
+  const find = (e) => state.log.find((x) => x[E.key] === e[E.key]) || e;
+  const d = receiptData({ main: find(old.main), swipes: old.swipes.map(find), peek: old.peek, chatId: old.chatId });
+  if (receiptSig(d) === RC.sig) return;
+  if (RC.mode === "drawer") {
+    const aside = ui.receipt.querySelector(".akb-rd");
+    if (!aside) return;
+    const y = aside.scrollTop;
+    RC.ctx = d;
+    RC.sig = receiptSig(d);
+    aside.innerHTML = detailHtml(d);
+    aside.scrollTop = y;
+  } else if (RC.slot?.isConnected) renderReceipt(RC.slot, { main: d.main, swipes: d.swipes, peek: d.peek, chatId: d.chatId });
+});
 
 // "N원 할인!" 메모가 금액 칸을 덮으면 막대 위로 올린다
 function fitMemo(slot) {
@@ -5132,15 +5508,21 @@ function openReceiptDetail(d) {
   ui.receipt = root;
   RC.mode = "drawer";
   RC.ctx = d;
+  RC.sig = receiptSig(d);
+  if (d.canCheck) copCheckOnOpen(d.mv.account);
   requestAnimationFrame(() => root.classList.add("is-in"));
 }
 
 function receiptCopyText(d) {
   const m = d.main;
-  const lines = [`[API 가계부 영수증] ${chatName(d.chatId)} ${dateText(m[E.t])} ${timeText(m[E.t])}`, `이번 턴 ${usd(d.turnUsd)} (${won(d.turnKrw)})`];
-  for (const s of d.steps) lines.push(`- ${s.name}${s.sub ? ` (${s.sub})` : ""}: ${s.unpriced ? "단가 없음" : `${usd(s.usd)} (${won(s.krw)})`}`);
-  if (d.rrCount) lines.push(`리롤 ${d.rrCount}번까지 합치면 ${usd(d.allUsd)} (${won(d.allKrw)})`);
-  if (d.breakdown) for (const r of d.breakdown.rows) lines.push(`  · ${SECTION[r.cat].label} ${num(r.tokens)} tok: ${won(r.krw)}`);
+  const T = (krw) => (d.cop ? d.fmt(krw).big : `${usd(krw / d.rate)} (${won(krw)})`);
+  const lines = [`[API 가계부 영수증] ${chatName(d.chatId)} ${dateText(m[E.t])} ${timeText(m[E.t])}`, `이번 턴 ${d.cop && d.pend ? "약 " : ""}${T(d.turnKrw)}`];
+  for (const s of d.steps) lines.push(`- ${s.name}${s.sub ? ` (${s.sub})` : ""}: ${s.unpriced ? "단가 없음" : s.big || T(s.krw)}`);
+  if (d.rrCount) lines.push(`리롤 ${d.rrCount}번까지 합치면 ${T(d.allKrw)}`);
+  if (d.otherText) lines.push(`이 턴에 같이 나간 것: ${d.otherText}`);
+  if (d.cop === "over") lines.push("한 달 크레딧을 다 써서 따로 청구돼요");
+  if (d.copNote) lines.push(d.copNote.say);
+  if (d.breakdown) for (const r of d.breakdown.rows) lines.push(`  · ${SECTION[r.cat].label} ${num(r.tokens)} tok: ${d.cop ? d.fmt(r.krw).big : won(r.krw)}`);
   return lines.join("\n");
 }
 
