@@ -527,7 +527,8 @@
 .akb-lbig small { font-size: 15px; font-weight: 500; color: var(--k-won); margin-left: 7px; letter-spacing: 0; }
 .akb-lbig.is-empty { color: var(--k-mt); }
 .akb-lhero-k { font-size: 13px; }
-.akb-lsub { margin: 6px 0 0; font-size: 12px; color: var(--k-t); text-align: center; }
+.akb-lsub { margin: 6px 0 0; font-size: 12px; color: var(--k-t); text-align: center; line-height: 1.6; }
+.akb-lover { color: var(--k-warn); font-weight: 700; word-break: keep-all; }
 .akb-lempty { margin: 8px 0; font-size: 12.5px; color: var(--k-mt); text-align: center; }
 .akb-lsec { margin: 22px 0 -6px; font-size: 13px; font-weight: 700; color: var(--k-mt); }
 .akb-lfoot { margin: 18px 4px 0; font-size: 11.5px; color: var(--k-t); line-height: 1.55; }
@@ -779,7 +780,7 @@
 .akb-sheet .akb-inp.is-select select, .akb-onb .akb-inp.is-select select { cursor: pointer; padding-right: 2px; }
 .akb-sheet .akb-inp.is-date input, .akb-onb .akb-inp.is-date input { font-weight: 700; color-scheme: light; }
 .akb-dark .akb-inp.is-date input { color-scheme: dark; }
-.akb-sheet .akb-inp em, .akb-onb .akb-inp em { position: relative; font-style: normal; font-weight: 700; font-size: 13px; color: var(--k-ink); }
+.akb-sheet .akb-inp em, .akb-onb .akb-inp em { position: relative; white-space: nowrap; font-style: normal; font-weight: 700; font-size: 13px; color: var(--k-ink); }
 .akb-sheet .akb-inp:focus-within, .akb-onb .akb-inp:focus-within { box-shadow: none; }
 .akb-inp:focus-within .akb-wobf rect { stroke: var(--k-pink); stroke-width: 1.8; }
 .akb-sheet input::placeholder, .akb-onb input::placeholder { color: #c3b8ae; font-weight: 400; }
@@ -933,6 +934,8 @@
   .akb-onb .akb-pick { grid-template-columns: 1fr; }
   /* 아이폰 확대 막기: 휴대폰에서만 16px, 칸 안쪽도 맞춰서 넓힌다 */
   .akb-sheet .akb-field, .akb-onb .akb-field { grid-template-columns: minmax(96px, 1fr) auto; }
+  .akb-sheet .akb-field.is-plan, .akb-onb .akb-field.is-plan { grid-template-columns: 1fr; }
+  .akb-sheet .akb-field.is-plan .akb-chips, .akb-onb .akb-field.is-plan .akb-chips { justify-self: start; flex-wrap: wrap; max-width: 100%; }
   .akb-sheet .akb-inp, .akb-onb .akb-inp { padding: 7px 12px; width: 136px; }
   .akb-sheet .akb-inp.is-left, .akb-onb .akb-inp.is-left { width: 160px; }
   .akb-sheet .akb-inp.is-date, .akb-onb .akb-inp.is-date { width: 160px; }

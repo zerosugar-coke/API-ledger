@@ -2,7 +2,7 @@
 // 답장·에이전트·다른 확장·기억서재가 쓴 토큰을 그때의 단가와 환율로 계산해 기록한다.
 "use strict";
 
-const AKB_VERSION = "1.3.8";
+const AKB_VERSION = "1.3.9";
 let akbDisposed = false;
 const akbCleanups = [];
 const onCleanup = (fn) => akbCleanups.push(fn);
@@ -289,7 +289,7 @@ function newAccount(type) {
     anchor: null, // { amount, at } 직접 적은 잔액
     auto: null, // { balance, currency, at, error }
     prices: base.prices(),
-    copilot: type === "copilot" ? { user: "", allowance: 300 } : undefined,
+    copilot: type === "copilot" ? { user: "", plan: "pro", allowance: COPILOT_PLANS.pro, reqAllowance: 300, payDay: 0, payDate: "" } : undefined,
     budget: { month: 0, day: 0 }, // 1.3.6: 한도는 계좌마다
     alertPct: 20, // 1.3.6: 잔액 알림 %도 계좌마다
     created: Date.now(),
@@ -498,8 +498,75 @@ function migrateCfg(cfg) {
       if (a.budget.day === undefined) a.budget.day = 0;
     }
     if (a.alertPct === undefined) a.alertPct = cfg.alertPct === undefined ? 20 : Number(cfg.alertPct) || 0;
+    if (a.type === "copilot") migrateCopilot(a);
   }
   return cfg;
+}
+
+/* ───── 코파일럿: 1.3.9부터 AI 크레딧(1크레딧 = $0.01)으로 센다. 연간 요금제는 기간이 끝날 때까지 요청 횟수 ───── */
+
+// 한 달에 받는 크레딧(기본 + 덤). 깃허브가 덤을 바꿀 수 있어서 설정에서 고쳐 적을 수 있다.
+const COPILOT_PLANS = { pro: 1500, proplus: 7000, max: 20000 };
+const COPILOT_PLAN_CHIPS = [["pro", "Pro"], ["proplus", "Pro+"], ["max", "Max"], ["custom", "직접 적기"], ["annual", "연간"]];
+const copIsReq = (a) => a?.copilot?.plan === "annual";
+const copUnit = (a) => (copIsReq(a) ? "REQ" : "CRD");
+const copAllowance = (a) => Number(copIsReq(a) ? a?.copilot?.reqAllowance : a?.copilot?.allowance) || 0;
+// 크레딧 숫자: 10보다 작으면 소수 한 자리(0.4), 그보다 크면 반올림
+function crd(n) {
+  const v = Number(n) || 0;
+  return v > 0 && v < 10 ? String(Math.round(v * 10) / 10) : num(v);
+}
+const copAmount = (a, n) => (copIsReq(a) ? `${num(n)}번` : `${crd(n)} 크레딧`);
+// 받아 둔 사용량. 세는 방식(크레딧·요청)을 바꾼 뒤의 옛 숫자는 쓰지 않는다.
+function copAuto(a) {
+  const x = a?.auto;
+  if (!x) return null;
+  return x.used !== undefined && x.currency !== copUnit(a) ? null : x;
+}
+// 1.3.8까지는 요청 횟수만 있었다. 적어 둔 요청 수는 연간 요금제용으로 남기고, 크레딧 방식으로 옮긴다.
+function migrateCopilot(a) {
+  if (!isObj(a.copilot)) a.copilot = { user: "" };
+  const c = a.copilot;
+  if (c.plan === undefined) {
+    const old = Number(c.allowance) || 0;
+    c.reqAllowance = old || 300;
+    c.plan = old >= 1500 ? "proplus" : "pro";
+    c.allowance = COPILOT_PLANS[c.plan];
+  }
+  if (c.reqAllowance === undefined) c.reqAllowance = 300;
+  if (c.payDay === undefined) c.payDay = 0;
+  if (c.payDate === undefined) c.payDate = "";
+}
+// 다음 결제일(그날 0시). 매달 N일이면 이번 달이나 다음 달, 연간이면 적어 둔 날짜를 해마다 넘긴다. 없는 날(31일 등)은 그 달 마지막 날.
+function copNextPay(a, nowT = Date.now()) {
+  const c = a?.copilot;
+  if (!c) return null;
+  const now = new Date(nowT);
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const at = (y, mo, d) => new Date(y, mo, Math.min(d, new Date(y, mo + 1, 0).getDate())).getTime();
+  if (c.plan === "annual") {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(c.payDate || ""));
+    if (!m) return null;
+    const mo = Number(m[2]) - 1;
+    const d = Number(m[3]);
+    if (mo < 0 || mo > 11 || d < 1 || d > 31) return null;
+    let y = Math.max(Number(m[1]), now.getFullYear() - 1);
+    while (at(y, mo, d) < today) y++;
+    return at(y, mo, d);
+  }
+  const day = Math.floor(Number(c.payDay) || 0);
+  if (day < 1 || day > 31) return null;
+  const t = at(now.getFullYear(), now.getMonth(), day);
+  return t >= today ? t : at(now.getFullYear(), now.getMonth() + 1, day);
+}
+function copPayText(a, nowT = Date.now()) {
+  const t = copNextPay(a, nowT);
+  if (!t) return "";
+  const now = new Date(nowT);
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const left = Math.round((t - today) / 86400000);
+  const d = new Date(t);
+  return `다음 결제일 ${d.getFullYear() !== now.getFullYear() ? `${d.getFullYear()}년 ` : ""}${dateText(t, true)} (${left ? `${left}일 남음` : "오늘"})`;
 }
 
 // 계좌 한도(원). 0이면 안 씀
@@ -2141,39 +2208,45 @@ async function fetchBalance(account, force = false) {
 
 async function fetchCopilot(account) {
   const user = String(account.copilot?.user || "").trim();
-  if (!user) throw Error("깃허브 아이디가 없어요");
+  if (!user) throw Error("깃허브 사용자 이름이 없어요");
+  const req = copIsReq(account);
+  const unit = copUnit(account);
   const now = new Date();
-  const url = (extra = "") => `https://api.github.com/users/${encodeURIComponent(user)}/settings/billing/premium_request/usage?year=${now.getUTCFullYear()}&month=${now.getUTCMonth() + 1}${extra}`;
+  const base = `https://api.github.com/users/${encodeURIComponent(user)}/settings/billing/${req ? "premium_request" : "ai_credit"}/usage`;
   const headers = { Authorization: `Bearer ${String(account.key || "").trim()}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
-  const r = await ownFetch(url(), { headers });
-  if (!r.ok) throw Error(r.status === 403 || r.status === 401 ? "토큰 권한(Plan 읽기)을 확인해 주세요" : `깃허브 ${r.status}`);
-  const j = await r.json();
-  const items = (Array.isArray(j?.usageItems) ? j.usageItems : []).filter((i) => /copilot/i.test(`${i.product} ${i.sku}`));
-  const used = items.reduce((n, i) => n + (Number(i.grossQuantity) || 0), 0);
+  const r = await ownFetch(`${base}?year=${now.getUTCFullYear()}&month=${now.getUTCMonth() + 1}`, { headers });
+  if (!r.ok)
+    throw Error(r.status === 403 || r.status === 401 ? "토큰 권한(Plan 읽기)을 확인해 주세요" : r.status === 404 ? "깃허브 사용자 이름을 확인해 주세요 (이메일이 아니라 github.com/ 뒤의 이름)" : `깃허브 ${r.status}`);
+  // 요청 횟수는 코파일럿 줄의 개수, 크레딧은 줄마다 금액으로 센다(1크레딧 = $0.01).
+  const mine = (j) => (Array.isArray(j?.usageItems) ? j.usageItems : []).filter((i) => !req || /copilot/i.test(`${i.product} ${i.sku}`));
+  const qty = (i) => {
+    if (req) return Number(i.grossQuantity) || 0;
+    const amount = Number(i.grossAmount);
+    return amount > 0 ? Math.round(amount * 1e6) / 1e4 : Number(i.grossQuantity) || 0;
+  };
+  const items = mine(await r.json());
+  const used = items.reduce((n, i) => n + qty(i), 0);
+  // 한 달 크레딧을 넘겨서 따로 청구되는 돈(달러)
+  const over = req ? 0 : Math.max(0, items.reduce((n, i) => n + (Number(i.netAmount) || 0), 0));
   const models = {};
-  for (const i of items) models[i.model || "기타"] = (models[i.model || "기타"] || 0) + (Number(i.grossQuantity) || 0);
-  // 최근 7일 하루치는 한 번에 하나씩 묻는다(오늘만 매번 새로).
-  const daily = account.copilotDays || {};
+  for (const i of items) models[i.model || "기타"] = (models[i.model || "기타"] || 0) + qty(i);
+  // 최근 7일 하루치는 한 번에 하나씩 묻는다(오늘만 매번 새로). 세는 방식이 바뀌었으면 처음부터.
+  const daily = account.copilotDaysUnit === unit ? account.copilotDays || {} : {};
   for (let i = 6; i >= 0; i--) {
     const d = new Date(Date.now() - i * 86400000);
     const k = `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
     if (daily[k] !== undefined && i > 0) continue;
     try {
-      const dr = await ownFetch(
-        `https://api.github.com/users/${encodeURIComponent(user)}/settings/billing/premium_request/usage?year=${d.getUTCFullYear()}&month=${d.getUTCMonth() + 1}&day=${d.getUTCDate()}`,
-        { headers },
-      );
-      if (dr.ok) {
-        const dj = await dr.json();
-        daily[k] = (dj?.usageItems || []).filter((x) => /copilot/i.test(`${x.product} ${x.sku}`)).reduce((n, x) => n + (Number(x.grossQuantity) || 0), 0);
-      }
+      const dr = await ownFetch(`${base}?year=${d.getUTCFullYear()}&month=${d.getUTCMonth() + 1}&day=${d.getUTCDate()}`, { headers });
+      if (dr.ok) daily[k] = mine(await dr.json()).reduce((n, x) => n + qty(x), 0);
     } catch {
       /* 그날은 건너뛴다 */
     }
   }
   const keys = Object.keys(daily).sort().slice(-14);
   account.copilotDays = Object.fromEntries(keys.map((k) => [k, daily[k]]));
-  return { balance: Math.max(0, (Number(account.copilot?.allowance) || 0) - used), used, models, currency: "REQ" };
+  account.copilotDaysUnit = unit;
+  return { balance: Math.max(0, copAllowance(account) - used), used, over, models, currency: unit };
 }
 
 let refreshing = false;
@@ -2684,14 +2757,14 @@ function accountLine(account, from, monthTotal) {
   let bat = "";
   let right;
   if (account.type === "copilot") {
-    const a = account.auto;
-    const allowance = Number(account.copilot?.allowance) || 0;
+    const a = copAuto(account);
+    const allowance = copAllowance(account);
     if (a && a.used !== undefined) {
       const left = Math.max(0, allowance - a.used);
-      val = `${num(left)}번`;
-      sub = "남은 요청";
+      val = copIsReq(account) ? `${num(left)}번` : crd(left);
+      sub = copIsReq(account) ? "남은 요청" : "남은 크레딧";
       if (allowance) bat = kitMiniBat((left / allowance) * 100, "#cfe8f5");
-    } else sub = a?.error ? "확인 못 함" : "확인 전";
+    } else sub = account.auto?.error ? "확인 못 함" : "확인 전";
     right = `<small>이번 달 —</small>`;
   } else {
     const info = walletInfo(account);
@@ -3245,7 +3318,9 @@ function copilotView(account) {
   const box = h("div.akb-lacct");
   const paper = h("div.akb-paper.akb-lwallet");
   paper.innerHTML = tapeHtml("corner");
-  const a = account.auto;
+  const err = account.auto?.error;
+  const a = copAuto(account);
+  const req = copIsReq(account);
   paper.append(
     h(
       "div.akb-lwallet-top",
@@ -3254,34 +3329,38 @@ function copilotView(account) {
       h(
         "span.akb-lbtns",
         null,
-        h("span.akb-lsynced" + (a?.error ? ".is-bad" : ""), null, a?.error ? "확인 못 함" : a?.at ? `${agoText(a.at)} 확인` : "확인 전"),
+        h("span.akb-lsynced" + (err ? ".is-bad" : ""), null, err ? "확인 못 함" : a?.at ? `${agoText(a.at)} 확인` : "확인 전"),
         h("button.akb-hbtn.akb-linkbtn", { type: "button", onClick: () => refreshBalances(true).then(renderPanel) }, "↻ 다시 확인"),
         h("button.akb-hbtn", { type: "button", onClick: () => openAccountSettings(account) }, "⚙ 계좌 설정"),
       ),
     ),
   );
-  const allowance = Number(account.copilot?.allowance) || 0;
+  const allowance = copAllowance(account);
+  const pay = copPayText(account);
   if (!a || a.used === undefined) {
-    paper.append(htmlNode("div.akb-lbig.is-empty", "—"), h("p.akb-lsub", null, a?.error || "계좌 설정에서 깃허브 아이디와 토큰을 넣어 주세요"));
+    const sub = h("p.akb-lsub", null, err || "계좌 설정에서 깃허브 사용자 이름과 토큰을 넣어 주세요");
+    if (pay) sub.append(h("br"), pay);
+    paper.append(htmlNode("div.akb-lbig.is-empty", "—"), sub);
   } else {
     const left = Math.max(0, allowance - a.used);
-    paper.append(htmlNode("div.akb-lbig.akb-num", `${num(left)}번<small>/ ${num(allowance)}번</small>`));
+    paper.append(htmlNode("div.akb-lbig.akb-num", req ? `${num(left)}번<small>/ ${num(allowance)}번</small>` : `${crd(left)} 크레딧<small>/ ${num(allowance)}</small>`));
     if (allowance) paper.append(htmlNode("div.akb-lbat", kitMiniBat((left / allowance) * 100, "#cfe8f5")));
     const now = new Date();
     const reset = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
     const daysLeft = Math.ceil((reset.getTime() - Date.now()) / 86400000);
-    paper.append(
-      h(
-        "p.akb-lsub",
-        null,
-        `${num(a.used)}번 씀 · ${reset.getMonth() + 1}월 ${reset.getDate()}일 ${WEEK[reset.getDay()]}요일 ${reset.getHours() < 12 ? "오전" : "오후"} ${reset.getHours() % 12 || 12}시에 다시 채워져요 (${daysLeft}일 남음)`,
-      ),
-    );
+    const resetText = `${reset.getMonth() + 1}월 ${reset.getDate()}일 ${WEEK[reset.getDay()]}요일 ${reset.getHours() < 12 ? "오전" : "오후"} ${reset.getHours() % 12 || 12}시에 다시 채워져요 (${daysLeft}일 남음)`;
+    const over = req ? 0 : Number(a.over) || 0;
+    const sub = h("p.akb-lsub");
+    // 한 달 크레딧을 넘겨 쓴 만큼은 깃허브가 따로 청구한다(깃허브가 알려 준 금액 그대로).
+    if (over > 0) sub.append(`${copAmount(account, a.used)} 씀 · `, h("b.akb-lover", null, `넘게 쓴 ${crd(over * 100)} 크레딧은 $${over.toFixed(2)}로 따로 청구돼요`), h("br"), resetText);
+    else sub.append(`${copAmount(account, a.used)} 씀 · ${resetText}`);
+    if (pay) sub.append(h("br"), pay);
+    paper.append(sub);
   }
   box.append(paper);
   const card = h("div.akb-lcard.akb-lweek");
-  card.innerHTML = kitSH("최근 7일 요청", "yellow");
-  const daily = account.copilotDays || {};
+  card.innerHTML = kitSH(req ? "최근 7일 요청" : "최근 7일 크레딧", "yellow");
+  const daily = account.copilotDaysUnit === copUnit(account) ? account.copilotDays || {} : {};
   const keys = Object.keys(daily).sort().slice(-7);
   if (keys.length) {
     const max = Math.max(...keys.map((k) => daily[k]), 1);
@@ -3291,20 +3370,30 @@ function copilotView(account) {
       htmlNode(
         "div.akb-lwk",
         keys
-          .map((k) => `<div class="akb-lwk-c${k === todayK ? " is-today" : ""}"><span class="akb-num">${num(daily[k])}</span><i style="height:${Math.max(2, (daily[k] / max) * 40).toFixed(1)}px"></i>${k === todayK ? "오늘" : `${Number(k.slice(5, 7))}/${Number(k.slice(8))}`}</div>`)
+          .map((k) => `<div class="akb-lwk-c${k === todayK ? " is-today" : ""}"><span class="akb-num">${req ? num(daily[k]) : crd(daily[k])}</span><i style="height:${Math.max(2, (daily[k] / max) * 40).toFixed(1)}px"></i>${k === todayK ? "오늘" : `${Number(k.slice(5, 7))}/${Number(k.slice(8))}`}</div>`)
           .join(""),
       ),
     );
   } else card.append(h("p.akb-lempty", null, "아직 확인한 기록이 없어요."));
   box.append(card);
-  const models = Object.entries(account.auto?.models || {}).sort((x, y) => y[1] - x[1]);
+  const models = Object.entries(a?.models || {})
+    .filter((x) => x[1] > 0)
+    .sort((x, y) => y[1] - x[1]);
   if (models.length) {
     const list = h("div.akb-lcard.akb-lmodels");
     list.innerHTML = kitSH("모델별 (이번 달)", "violet");
-    for (const [model, count] of models) list.append(h("div.akb-lsl", null, h("span.akb-lsl-n", null, model), h("span.akb-lsl-w"), h("span.akb-lsl-a.akb-num", null, h("b", null, `${num(count)}번`))));
+    for (const [model, count] of models) list.append(h("div.akb-lsl", null, h("span.akb-lsl-n", null, model), h("span.akb-lsl-w"), h("span.akb-lsl-a.akb-num", null, h("b", null, copAmount(account, count)))));
     box.append(list);
   }
-  box.append(h("p.akb-lfoot", null, "코파일럿은 돈이 아니라 요청 횟수라서, 다른 계좌의 지출 합계와 달력에는 들어가지 않아요. 깃허브가 알려 주는 최근 기록만 볼 수 있어요."));
+  box.append(
+    h(
+      "p.akb-lfoot",
+      null,
+      req
+        ? "코파일럿은 돈이 아니라 요청 횟수라서, 다른 계좌의 지출 합계와 달력에는 들어가지 않아요. 깃허브가 알려 주는 최근 기록만 볼 수 있어요."
+        : "코파일럿은 구독료에 들어 있는 크레딧이라서, 다른 계좌의 지출 합계와 달력에는 들어가지 않아요. 깃허브가 알려 주는 최근 기록만 볼 수 있어요.",
+    ),
+  );
   return box;
 }
 /* ───── 설정 탭 ───── */
@@ -3368,6 +3457,51 @@ function textInput(value, onChange, { type = "text", placeholder = "" } = {}) {
 
 function switchBox(on, onChange) {
   return h("button.akb-switch" + (on ? ".is-on" : ""), { type: "button", role: "switch", "aria-checked": String(on), onClick: () => onChange(!on) });
+}
+
+// 코파일럿 칸(계좌 설정과 「+ 계좌」에서 같이 쓴다).
+// save(다시 받기): 값이 바뀌면 부른다. rerender: 요금제를 바꿔 칸 모양이 달라질 때 부른다.
+function copilotFields(c, save, rerender) {
+  const req = c.plan === "annual";
+  const out = [];
+  out.push(field("깃허브 사용자 이름", "github.com/ 뒤에 나오는 이름이에요. 이메일이 아니에요", textInput(c.user, (v) => ((c.user = v), save(true)))));
+  const plan = field(
+    "요금제",
+    req ? "연간은 끝날 때까지 요청 횟수로 세요" : "고르면 아래 한 달 크레딧이 채워져요",
+    chips(COPILOT_PLAN_CHIPS, c.plan, (v) => {
+      if (v === c.plan) return;
+      c.plan = v;
+      if (COPILOT_PLANS[v]) c.allowance = COPILOT_PLANS[v];
+      save(true);
+      rerender();
+    }),
+  );
+  plan.classList.add("is-plan"); // 단추가 다섯 개라 휴대폰에서는 이름 아래로 내린다
+  out.push(plan);
+  if (req) {
+    out.push(field("한 달에 쓸 수 있는 요청", "쓰는 요금제의 프리미엄 요청 수", numberInput(c.reqAllowance, (v) => ((c.reqAllowance = v), save(false)), "번")));
+    out.push(field("다음 결제일", "구독료가 빠져나가는 날이에요. 없으면 비워 두세요", textInput(c.payDate, (v) => ((c.payDate = v), save(false)), { type: "date" })));
+  } else {
+    out.push(field("한 달 크레딧", "깃허브 결제 화면의 AI usage에 나오는 양과 다르면 고쳐 적어 주세요", numberInput(c.allowance, (v) => ((c.allowance = v), save(false)), "크레딧")));
+    out.push(
+      field(
+        "매달 결제일",
+        "구독료가 빠져나가는 날이에요. 없으면 비워 두세요",
+        numberInput(
+          c.payDay,
+          (v) => {
+            const day = Math.min(31, Math.floor(Number(v) || 0));
+            c.payDay = day;
+            save(false);
+            if (day !== v) rerender(); // 31보다 크거나 소수로 적으면 고친 값으로 다시 보여 준다
+          },
+          "일",
+          { clearable: true, placeholder: "—" },
+        ),
+      ),
+    );
+  }
+  return out;
 }
 
 function saveCfg() {
@@ -3691,8 +3825,22 @@ function accountSettings(account, close) {
     );
   if (account.type === "newapi") wallet.push(field("사이트 주소", "마리나라 연결에 적은 주소와 같으면 그 연결의 비용이 이 계좌에서 빠져요", textInput(account.baseUrl, (v) => set({ baseUrl: v }), { placeholder: "https://api.example.com" })));
   if (account.type === "copilot") {
-    wallet.push(field("깃허브 아이디", null, textInput(account.copilot.user, (v) => ((account.copilot.user = v), saveCfg()))));
-    wallet.push(field("한 달에 쓸 수 있는 요청", "쓰는 요금제의 프리미엄 요청 수", numberInput(account.copilot.allowance, (v) => ((account.copilot.allowance = v), saveCfg()), "번")));
+    wallet.push(
+      ...copilotFields(
+        account.copilot,
+        (refetch) => {
+          if (refetch) {
+            account.auto = null; // 사용자 이름·요금제가 바뀌면 옛 숫자는 버리고 새로 받는다
+            saveCfg();
+            refreshSoon();
+          } else {
+            if (account.auto?.used !== undefined) account.auto.balance = Math.max(0, copAllowance(account) - account.auto.used);
+            saveCfg();
+          }
+        },
+        redraw,
+      ),
+    );
   }
   if (account.mode === "auto") {
     wallet.push(
@@ -3907,6 +4055,8 @@ function openSheet(content, { live = false, cls = "" } = {}) {
     }
     ui.sheet?.remove();
     ui.sheet = null;
+    // 창에서 고친 값(결제일·만료일 등)이 닫자마자 뒤 화면에 보이게 한다
+    if (ui.open && ui.tab !== "settings" && ui.tab !== "onboard") softRender(0);
   };
   wrap.addEventListener("click", (event) => event.target === wrap && close());
   const fill = () => {
@@ -3997,7 +4147,7 @@ function onboardView() {
             },
           },
           typeMark(type, 34),
-          h("span", null, h("b", null, t.label), h("small" + (t.auto ? ".akb-good" : ""), null, type === "copilot" ? "남은 요청 횟수 확인" : type === "newapi" ? "linkapi 같은 중계 사이트" : t.auto ? "잔액 자동 확인" : "잔액을 직접 적어요")),
+          h("span", null, h("b", null, t.label), h("small" + (t.auto ? ".akb-good" : ""), null, type === "copilot" ? "남은 크레딧 확인" : type === "newapi" ? "linkapi 같은 중계 사이트" : t.auto ? "잔액 자동 확인" : "잔액을 직접 적어요")),
           h("span.akb-chk"),
         ),
       );
@@ -4114,10 +4264,7 @@ function accountForm(draft, compact) {
     for (const g of mine) card.append(h("p.akb-conn", null, `마리나라 연결 「${g.name}」${g.apiKeyLast4 ? ` (키 …${g.apiKeyLast4})` : ""}과 묶어요${g.balanceSource ? " · 잔액은 마리나라가 확인해 줘요" : ""}`));
   }
   if (t.auto && draft.type !== "copilot") card.append(field("잔액은 어떻게 알까요?", null, chips([["auto", "자동 확인"], ["manual", "직접 적기"]], draft.mode, (v) => ((draft.mode = v), rerender()))));
-  if (draft.type === "copilot") {
-    card.append(field("깃허브 아이디", null, textInput(draft.copilot.user, (v) => (draft.copilot.user = v))));
-    card.append(field("한 달에 쓸 수 있는 요청", "쓰는 요금제의 프리미엄 요청 수", numberInput(draft.copilot.allowance, (v) => (draft.copilot.allowance = v), "번")));
-  }
+  if (draft.type === "copilot") card.append(...copilotFields(draft.copilot, () => {}, rerender));
   if (draft.mode === "auto") {
     const result = h("div.akb-check-slot");
     const keyField = textInput(draft.key, (v) => (draft.key = v), { type: "password", placeholder: "붙여 넣기" });
@@ -4133,7 +4280,7 @@ function accountForm(draft, compact) {
             try {
               const r = await fetchBalance(draft);
               draft.auto = { ...r, at: Date.now(), error: "" };
-              result.replaceChildren(h("div.akb-check", null, h("i"), h("span", null, "잔액을 받아왔어요: ", h("b", null, r.currency === "REQ" ? `${num(r.balance)}번 남음` : money(r.balance, r.currency)))));
+              result.replaceChildren(h("div.akb-check", null, h("i"), h("span", null, "잔액을 받아왔어요: ", h("b", null, r.currency === "REQ" || r.currency === "CRD" ? `${copAmount(draft, r.balance)} 남음` : money(r.balance, r.currency)))));
             } catch (error) {
               const message = String(error?.message || error);
               result.replaceChildren(h("div.akb-check.is-bad", null, h("i"), h("span", null, /Failed to fetch|NetworkError|Load failed/i.test(message) ? "이 사이트는 브라우저에서 잔액 묻는 걸 막아 뒀어요. 「직접 적기」로 바꿔 주세요." : message)));
@@ -4487,8 +4634,8 @@ const entryKrw = (e) => (e[E.usd] < 0 ? 0 : e[E.krw]);
 function receiptBalance(account) {
   if (!account) return null;
   if (account.type === "copilot") {
-    const left = account.auto?.balance;
-    return left === undefined ? null : { name: account.name, text: `${num(left)}번`, other: "남은 요청", pct: null, low: false };
+    const left = copAuto(account)?.balance;
+    return left === undefined ? null : { name: account.name, text: copAmount(account, left), other: copIsReq(account) ? "남은 요청" : "남음", pct: null, low: false };
   }
   const bal = balanceOf(account);
   if (!bal) return null;
@@ -5680,7 +5827,7 @@ function menubarLabel(always = false) {
   if (!state.cfg.menubar && !always) return "";
   const account = menubarAccount();
   if (!account) return "";
-  if (account.type === "copilot") return account.auto?.balance !== undefined ? `${num(account.auto.balance)}번` : "";
+  if (account.type === "copilot") return copAuto(account)?.balance !== undefined ? copAmount(account, copAuto(account).balance) : "";
   const bal = balanceOf(account);
   return bal ? money(bal.amount, bal.currency) : "";
 }
@@ -5706,7 +5853,7 @@ function showTip(anchor) {
   tipNode = h(
     "div.akb-hover",
     { role: "tooltip" },
-    h("div", null, h("b", null, label || "—"), account.type === "copilot" ? " 남은 요청" : " 남음"),
+    h("div", null, h("b", null, label || "—"), account.type === "copilot" && copIsReq(account) ? " 남은 요청" : " 남음"),
     h("small", null, `${account.name}${monthSpent != null ? ` · 이번 달 ${won(monthSpent)} 씀` : ""}`),
   );
   document.body.append(tipNode);
